@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Net;
-using System.Reflection;
 using System.Text.RegularExpressions;
 using ARSoft.Tools.Net.Dns;
 using DnsLoadBalancer.Configuration;
@@ -24,10 +23,9 @@ namespace DnsLoadBalancer.Services;
 ///   6. Rebinding   — NXDOMAIN if upstream returns a private/loopback address.
 ///
 /// CACHE:
-///   Simple ConcurrentDictionary keyed on "domain|qtype". Entries carry the
-///   original wire bytes and are re-parsed on each hit so that TTL decrement is
-///   applied without mutating cached state. Entries expire lazily on access;
-///   the cache is bounded by MaxCacheSize (new entries dropped when full).
+///   SIEVE-eviction cache (DnsResponseCache) keyed on "domain|qtype". Wire bytes
+///   are stored and re-parsed on each hit so TTL decrement never mutates cached
+///   state. Expired entries are removed lazily on access.
 ///
 /// LB STRATEGIES:
 ///   All five strategies now function correctly.
@@ -54,17 +52,7 @@ public sealed class LoadBalancer : ILoadBalancer
     // In-flight counter per upstream name, used by LeastConnections.
     private readonly ConcurrentDictionary<string, int> _inFlightCounts = new();
 
-    // ── Response cache ────────────────────────────────────────────────────
-
-    private sealed record CacheEntry(byte[] Wire, DateTimeOffset CachedAt, int MinTtlSeconds);
-    private readonly ConcurrentDictionary<string, CacheEntry> _cache = new();
-
-    // Reflect ARSoft's internal Encode() — same pattern used by DnsProcessor.
-    private static readonly MethodInfo _encodeMethod = typeof(DnsMessage)
-        .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
-        .Single(m => m.Name == "Encode"
-            && m.GetParameters().Length == 0
-            && m.ReturnType == typeof(DnsRawPackage));
+    private readonly DnsResponseCache _cache;
 
     // ── Construction ─────────────────────────────────────────────────────
 
@@ -77,6 +65,9 @@ public sealed class LoadBalancer : ILoadBalancer
         _settings = settings.Value;
         _logger = logger;
         _dosMitigation = dosMitigation;
+        _cache = new DnsResponseCache(
+            _settings.Global.EnableCache,
+            _settings.Global.MaxCacheSize);
 
         (_resolvers, _pipelines) = BuildUpstreams(httpClientFactory);
 
@@ -194,7 +185,7 @@ public sealed class LoadBalancer : ILoadBalancer
         }
 
         // ── Cache lookup ──────────────────────────────────────────────────
-        var cached = LookupCache(domain, qtype, query.TransactionID);
+        var cached = _cache.Lookup(domain, qtype, query.TransactionID);
         if (cached is not null)
         {
             _logger.LogDebug("Cache hit: {Domain} {Type}", domain, qtype);
@@ -244,7 +235,7 @@ public sealed class LoadBalancer : ILoadBalancer
                         if (response is not null)
                         {
                             response.TransactionID = query.TransactionID;
-                            StoreCache(domain, qtype, response);
+                            _cache.Store(domain, qtype, response);
                         }
                         return response;
                     }
@@ -262,7 +253,7 @@ public sealed class LoadBalancer : ILoadBalancer
         if (defaultResponse is not null)
         {
             defaultResponse.TransactionID = query.TransactionID;
-            StoreCache(domain, qtype, defaultResponse);
+            _cache.Store(domain, qtype, defaultResponse);
         }
         return defaultResponse;
     }
@@ -416,79 +407,6 @@ public sealed class LoadBalancer : ILoadBalancer
                 return true;
         }
         return false;
-    }
-
-    // ── Response cache ────────────────────────────────────────────────────
-
-    private DnsMessage? LookupCache(string domain, RecordType qtype, ushort transactionId)
-    {
-        if (!_settings.Global.EnableCache) return null;
-
-        var key = CacheKey(domain, qtype);
-        if (!_cache.TryGetValue(key, out var entry)) return null;
-
-        var elapsed   = (DateTimeOffset.UtcNow - entry.CachedAt).TotalSeconds;
-        var remaining = (int)(entry.MinTtlSeconds - elapsed);
-
-        if (remaining <= 0)
-        {
-            _cache.TryRemove(key, out _);
-            return null;
-        }
-
-        // Parse fresh copy from stored wire bytes; never mutate cached bytes.
-        var msg = DnsMessage.Parse(entry.Wire);
-        if (msg is null) return null;
-
-        msg.TransactionID = transactionId;
-
-        // Clamp each record's TTL to the remaining cache lifetime.
-        foreach (var r in msg.AnswerRecords)
-            r.TimeToLive = Math.Min(r.TimeToLive, remaining);
-        foreach (var r in msg.AuthorityRecords)
-            r.TimeToLive = Math.Min(r.TimeToLive, remaining);
-
-        return msg;
-    }
-
-    private void StoreCache(string domain, RecordType qtype, DnsMessage response)
-    {
-        if (!_settings.Global.EnableCache) return;
-        if (response.ReturnCode != ReturnCode.NoError) return;
-        if (response.AnswerRecords.Count == 0) return;
-
-        var minTtl = response.AnswerRecords
-            .Select(r => r.TimeToLive)
-            .Where(t => t > 0)
-            .DefaultIfEmpty(0)
-            .Min();
-
-        if (minTtl <= 0) return;
-
-        // Simple size cap: skip storing when full.  Existing entries age out by TTL.
-        if (_cache.Count >= _settings.Global.MaxCacheSize) return;
-
-        try
-        {
-            var wire = EncodeMessage(response);
-            _cache[CacheKey(domain, qtype)] = new CacheEntry(wire, DateTimeOffset.UtcNow, minTtl);
-        }
-        catch (Exception ex)
-        {
-            _logger.LogDebug(ex, "Cache store failed for {Domain}", domain);
-        }
-    }
-
-    private static string CacheKey(string domain, RecordType qtype) =>
-        $"{domain}|{(int)qtype}";
-
-    private static byte[] EncodeMessage(DnsMessage msg)
-    {
-        var raw = (DnsRawPackage)_encodeMethod.Invoke(msg, null)!;
-        var seg = raw.ToArraySegment(includeLengthHeader: false);
-        var data = new byte[seg.Count];
-        Buffer.BlockCopy(seg.Array!, seg.Offset, data, 0, seg.Count);
-        return data;
     }
 
     // ── Response builders ─────────────────────────────────────────────────

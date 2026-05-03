@@ -130,18 +130,10 @@ public sealed class TcpListenerService : BackgroundService, IAsyncDisposable
             {
                 var effectiveClient = (IPEndPoint)client.Client.RemoteEndPoint!;
 
-                // P1-2: Only parse PROXY headers from trusted senders.
-                var ppMode = _listener.ProxyProtocol;
                 var remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
-                if (ppMode != ProxyProtocolMode.None
-                    && _listener.TrustedProxies.Count > 0
-                    && !NetworkHelper.IsIpInCidrList(remoteIp, _listener.TrustedProxies))
-                {
-                    _logger.LogWarning(
-                        "TCP: PROXY header from untrusted sender {Ip} ignored — using connection address",
-                        remoteIp);
-                    ppMode = ProxyProtocolMode.None;
-                }
+                var ppMode = NetworkHelper.EffectiveProxyMode(
+                    _listener.ProxyProtocol, remoteIp, _listener.TrustedProxies,
+                    _logger, "TCP");
 
                 if (ppMode != ProxyProtocolMode.None)
                 {

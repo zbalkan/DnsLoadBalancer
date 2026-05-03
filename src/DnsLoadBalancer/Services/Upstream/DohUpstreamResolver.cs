@@ -1,7 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using ARSoft.Tools.Net.Dns;
-using static DnsLoadBalancer.Services.DnsProcessor;
+using DnsLoadBalancer.Services;
 
 namespace DnsLoadBalancer.Services.Upstream;
 
@@ -48,7 +48,7 @@ public sealed class DohUpstreamResolver : IUpstreamResolver
     public async Task<DnsMessage?> ResolveAsync(
         DnsMessage query, IPEndPoint originalClient, CancellationToken ct)
     {
-        var fwd = BuildForwardQuery(query, originalClient);
+        var fwd = ForwardQueryBuilder.Build(query);
         var wire = DnsMessageEncoding.EncodeToArray(fwd);
 
         var client = _factory.CreateClient("doh");
@@ -100,30 +100,4 @@ public sealed class DohUpstreamResolver : IUpstreamResolver
         }
     }
 
-    private static DnsMessage BuildForwardQuery(DnsMessage original, IPEndPoint client)
-    {
-        var fwd = new DnsMessage
-        {
-            TransactionID = (ushort)Random.Shared.Next(1, 65536),
-            IsQuery = true,
-            IsRecursionDesired = original.IsRecursionDesired,
-            OperationCode = original.OperationCode
-        };
-        fwd.Questions.AddRange(original.Questions);
-
-        // Propagate EDNS0 OPT record so the upstream resolver respects
-        // the client's UdpPayload size and DNSSEC OK (DO) preference.
-        var opt = original.AdditionalRecords.OfType<OptRecord>().FirstOrDefault();
-        if (opt is not null)
-        {
-            fwd.AdditionalRecords.Add(new OptRecord
-            {
-                UdpPayloadSize = opt.UdpPayloadSize,
-                IsDnsSecOk = opt.IsDnsSecOk,
-                Version = opt.Version
-            });
-        }
-
-        return fwd;
-    }
 }

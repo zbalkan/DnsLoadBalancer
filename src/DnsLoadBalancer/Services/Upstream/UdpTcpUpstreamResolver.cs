@@ -2,7 +2,7 @@ using System.Net;
 using System.Net.Sockets;
 using ARSoft.Tools.Net.Dns;
 using DnsLoadBalancer.ProxyProtocol;
-using static DnsLoadBalancer.Services.DnsProcessor;
+using DnsLoadBalancer.Services;
 
 namespace DnsLoadBalancer.Services.Upstream;
 
@@ -61,7 +61,7 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
     public async Task<DnsMessage?> ResolveAsync(
         DnsMessage query, IPEndPoint originalClient, CancellationToken ct)
     {
-        var fwd = BuildForwardQuery(query);
+        var fwd = ForwardQueryBuilder.Build(query);
 
         try
         {
@@ -177,38 +177,6 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Builds a sanitised forward query with a fresh transaction ID and
-    /// propagates the original EDNS0 OPT record so the upstream knows the
-    /// client's UDP payload size and DNSSEC preferences (DO bit).
-    /// </summary>
-    private static DnsMessage BuildForwardQuery(DnsMessage original)
-    {
-        var fwd = new DnsMessage
-        {
-            TransactionID = (ushort)Random.Shared.Next(1, 65536),
-            IsQuery = true,
-            IsRecursionDesired = original.IsRecursionDesired,
-            OperationCode = original.OperationCode
-        };
-        fwd.Questions.AddRange(original.Questions);
-
-        // ARSoft represents EDNS0 as OptRecord in AdditionalRecords.
-        // Copying it preserves UdpPayload, IsDnsSecOk, and client Version.
-        var opt = original.AdditionalRecords.OfType<OptRecord>().FirstOrDefault();
-        if (opt is not null)
-        {
-            fwd.AdditionalRecords.Add(new OptRecord
-            {
-                UdpPayloadSize = opt.UdpPayloadSize,
-                IsDnsSecOk = opt.IsDnsSecOk,
-                Version = opt.Version
-            });
-        }
-
-        return fwd;
-    }
 
     private DnsMessage? ValidateAndParse(
         byte[] data, ushort expectedTxId, string transport)

@@ -137,19 +137,11 @@ public sealed class TlsListenerService : BackgroundService, IAsyncDisposable
                 var effectiveClient = (IPEndPoint)client.Client.RemoteEndPoint!;
                 var rawStream = client.GetStream();
 
-                // Read PROXY Protocol header from plaintext stream BEFORE TLS handshake.
-                // P1-2: Only parse PROXY headers from trusted senders.
-                var ppMode = _listener.ProxyProtocol;
+                // PROXY Protocol header must be read from the plaintext stream BEFORE TLS handshake.
                 var remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
-                if (ppMode != ProxyProtocolMode.None
-                    && _listener.TrustedProxies.Count > 0
-                    && !NetworkHelper.IsIpInCidrList(remoteIp, _listener.TrustedProxies))
-                {
-                    _logger.LogWarning(
-                        "DoT: PROXY header from untrusted sender {Ip} ignored — using connection address",
-                        remoteIp);
-                    ppMode = ProxyProtocolMode.None;
-                }
+                var ppMode = NetworkHelper.EffectiveProxyMode(
+                    _listener.ProxyProtocol, remoteIp, _listener.TrustedProxies,
+                    _logger, "DoT");
 
                 if (ppMode != ProxyProtocolMode.None)
                 {

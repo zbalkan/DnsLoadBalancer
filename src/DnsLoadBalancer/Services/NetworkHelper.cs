@@ -1,4 +1,6 @@
 using System.Net;
+using DnsLoadBalancer.ProxyProtocol;
+using Microsoft.Extensions.Logging;
 
 namespace DnsLoadBalancer.Services;
 
@@ -63,4 +65,29 @@ internal static class NetworkHelper
 
     internal static bool IsPrivateAddress(IPAddress ip) =>
         IsIpInCidrList(ip, PrivateCidrs);
+
+    // ── PROXY Protocol trust gate ─────────────────────────────────────────
+
+    /// <summary>
+    /// Returns the effective PROXY Protocol mode for an incoming connection.
+    /// When <paramref name="trustedProxies"/> is non-empty and <paramref name="sender"/>
+    /// is not listed, the mode is downgraded to <see cref="ProxyProtocolMode.None"/>
+    /// and a warning is logged to prevent header-spoofing by untrusted senders.
+    /// </summary>
+    internal static ProxyProtocolMode EffectiveProxyMode(
+        ProxyProtocolMode configured,
+        IPAddress sender,
+        IList<string> trustedProxies,
+        ILogger logger,
+        string transport)
+    {
+        if (configured == ProxyProtocolMode.None) return ProxyProtocolMode.None;
+        if (trustedProxies.Count == 0) return configured;  // trust all (backward compat)
+        if (IsIpInCidrList(sender, trustedProxies)) return configured;
+
+        logger.LogWarning(
+            "{Transport}: PROXY header from untrusted sender {Ip} ignored — using connection address",
+            transport, sender);
+        return ProxyProtocolMode.None;
+    }
 }
