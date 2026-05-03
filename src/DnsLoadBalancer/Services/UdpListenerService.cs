@@ -117,13 +117,25 @@ public sealed class UdpListenerService : BackgroundService
             var dnsOffset = 0;
             var effectiveClient = forwarder;
 
-            if (_listener.ProxyProtocol != ProxyProtocolMode.None)
+            // P1-2: Only parse PROXY headers from trusted senders.
+            var ppMode = _listener.ProxyProtocol;
+            if (ppMode != ProxyProtocolMode.None
+                && _listener.TrustedProxies.Count > 0
+                && !NetworkHelper.IsIpInCidrList(forwarder.Address, _listener.TrustedProxies))
+            {
+                _logger.LogWarning(
+                    "UDP: PROXY header from untrusted sender {F} ignored — using connection address",
+                    forwarder.Address);
+                ppMode = ProxyProtocolMode.None;
+            }
+
+            if (ppMode != ProxyProtocolMode.None)
             {
                 try
                 {
                     var (header, offset) = ProxyProtocolParser.ParseFromDatagram(
                         buffer.AsSpan(0, result.ReceivedBytes),
-                        _listener.ProxyProtocol,
+                        ppMode,
                         _logger);
 
                     if (header is not null)

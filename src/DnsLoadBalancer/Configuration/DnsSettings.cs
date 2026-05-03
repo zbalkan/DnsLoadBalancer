@@ -17,6 +17,35 @@ public class GlobalSettings
     public int MaxConcurrentQueries { get; set; } = 10000;
     public int MaxDnsMessageSizeBytes { get; set; } = 4096;
     public DynamicBlockSettings? DynamicBlocking { get; set; }
+
+    /// <summary>
+    /// Source CIDRs allowed to send queries. Empty list = allow all (open resolver).
+    /// Set to your LAN prefixes to prevent abuse: ["192.168.0.0/16", "127.0.0.1/32"].
+    /// </summary>
+    public List<string> AllowedClients { get; set; } = [];
+
+    /// <summary>
+    /// Refuse QTYPE=ANY queries with RCODE=REFUSED to eliminate UDP reflection
+    /// amplification. Default: true.
+    /// </summary>
+    public bool RefuseAnyQueries { get; set; } = true;
+
+    /// <summary>
+    /// Return NXDOMAIN when an upstream response contains RFC 1918, loopback,
+    /// or link-local addresses, blocking DNS rebinding attacks. Default: true.
+    /// </summary>
+    public bool BlockRebinding { get; set; } = true;
+
+    /// <summary>
+    /// Enable the in-memory positive response cache. Default: true.
+    /// </summary>
+    public bool EnableCache { get; set; } = true;
+
+    /// <summary>
+    /// Maximum cached entries. New entries are dropped when the limit is
+    /// reached; existing entries expire naturally by TTL. Default: 10 000.
+    /// </summary>
+    public int MaxCacheSize { get; set; } = 10_000;
 }
 
 public class DynamicBlockSettings
@@ -56,6 +85,15 @@ public class ListenerSettings
     /// instance that forwards with UseProxyProtocol = true.
     /// </summary>
     public ProxyProtocolMode ProxyProtocol { get; set; } = ProxyProtocolMode.None;
+
+    /// <summary>
+    /// CIDRs from which PROXY Protocol headers are accepted. Empty = accept
+    /// from any sender (backward-compatible default). Explicitly set this when
+    /// ProxyProtocol is Optional or Required to prevent untrusted clients from
+    /// spoofing source IPs via injected PROXY headers.
+    /// Example: ["10.0.0.0/8", "127.0.0.1/32"]
+    /// </summary>
+    public List<string> TrustedProxies { get; set; } = [];
 }
 
 public class PoolSettings

@@ -3,6 +3,10 @@
 **dnsdist version baseline:** 1.9 (current stable as of 2025)
 **DnsLoadBalancer version baseline:** current `master` branch
 
+> **Implementation note (2025-05):** All Priority 1 security issues and both
+> Priority 2 correctness bugs have been resolved.  Items marked ✅ **fixed**
+> below were addressed in the same branch as this document.
+
 ---
 
 ## 1. Inbound Protocols (Listeners)
@@ -102,9 +106,9 @@
 | Round robin | ✅ `roundrobin` | ✅ `RoundRobin` | |
 | Weighted round robin | ✅ `wrandom` (weighted random) | ✅ `WeightedRoundRobin` | dnsdist calls it wrandom; semantics are probabilistic weighted, same approach |
 | Random | ✅ `random` | ✅ `Random` | |
-| Least outstanding | ✅ `leastOutstanding` — tracks in-flight query count per backend | ⚠️ `LeastConnections` stub — falls back to random | **Gap:** DnsLoadBalancer declares the strategy but falls back to random; dnsdist tracks actual outstanding query counts atomically |
+| Least outstanding | ✅ `leastOutstanding` — tracks in-flight query count per backend | ✅ **fixed** `LeastConnections` — atomic per-upstream in-flight counter via `ConcurrentDictionary` | |
 | Fastest (RTT) | ✅ `fastestServer` — EMA latency, epsilon-greedy | ❌ Planned (Phase 3) | dnsdist measures actual response latency per backend |
-| Consistent hashing (qname) | ✅ `chashed` — hash on query name for cache affinity | ⚠️ `Hashed` — hashes pool name only (constant) | **Gap:** DnsLoadBalancer hashes the pool name (always returns the same backend); dnsdist hashes the query's qname so the same domain always goes to the same backend |
+| Consistent hashing (qname) | ✅ `chashed` — hash on query name for cache affinity | ✅ **fixed** `Hashed` — hashes query name; falls back to pool name for non-query calls (health checks) | |
 | Consistent hashing (source IP) | ✅ `whashed` — hash on source IP | ❌ Not present | Sticky sessions per client |
 | First available | ✅ `firstAvailable` — use first healthy backend | ❌ Not present | Simple primary/fallback pattern |
 | Lua custom | ✅ Full Lua function | ❌ Not present | |
@@ -318,23 +322,23 @@
 
 ## 17. Prioritised Gap Analysis
 
-### Priority 1 — Security (should be addressed before production deployment)
+### Priority 1 — Security ✅ All resolved
 
-| # | Gap | Impact | Effort |
-|---|---|---|---|
-| P1-1 | **No global inbound ACL** — open resolver by default | Critical: any host can use DnsLB as a recursive forwarder | Low: add `AllowedClients: ["127.0.0.0/8"]` to `GlobalSettings` and check before `DosMitigationService` |
-| P1-2 | **No trusted-proxy ACL for PROXY Protocol** — any client can spoof source IP | High: undermines per-IP rate limiting and logging | Low: add `TrustedProxies` list to `ListenerSettings`; skip PROXY parse if sender not in list |
-| P1-3 | **No DNS rebinding protection** — upstream can return RFC 1918 addresses | High: enables SSRF via DNS | Medium: inspect `ARecord`/`AaaaRecord` in upstream response; return NXDOMAIN if private |
-| P1-4 | **No ANY query drop** — enables UDP amplification | Medium: outbound amplification vector | Low: add `QTypeRule`-equivalent check in `LoadBalancer.ForwardQueryAsync` |
+| # | Gap | Resolution |
+|---|---|---|
+| P1-1 | **No global inbound ACL** — open resolver by default | `GlobalSettings.AllowedClients` (CIDR list); empty = allow all. Checked first in `ForwardQueryAsync`. |
+| P1-2 | **No trusted-proxy ACL for PROXY Protocol** | `ListenerSettings.TrustedProxies`; PROXY header silently ignored from untrusted senders in UDP, TCP, and TLS listeners. |
+| P1-3 | **No DNS rebinding protection** | `GlobalSettings.BlockRebinding` (default true); upstream responses containing RFC 1918 / loopback / link-local addresses return NXDOMAIN. |
+| P1-4 | **No ANY query drop** | `GlobalSettings.RefuseAnyQueries` (default true); QTYPE=ANY queries return REFUSED before rule evaluation. |
 
-### Priority 2 — Correctness (bugs in existing features)
+### Priority 2 — Correctness
 
-| # | Gap | Impact | Effort |
-|---|---|---|---|
-| P2-1 | **`LeastConnections` falls back to random** — strategy is silently wrong | Medium: operators who configure it expect actual least-connections routing | Medium: track per-upstream in-flight count via `Interlocked` counter in `LoadBalancer` |
-| P2-2 | **`Hashed` hashes pool name, not query name** — always returns the same upstream | Medium: cache-affinity routing does not work | Low: change to hash `query.Questions[0].Name.ToString()` |
-| P2-3 | **No rise/fall thresholds** — one failure marks backend down; one success restores it | Medium: backend flapping under intermittent failures | Low: add `RiseThreshold` / `FallThreshold` counters to `HealthCheckService` |
-| P2-4 | **README claims Polly bulkhead; code does not have it** | Low: documentation inconsistency; operators may depend on concurrency cap | Low: either add the bulkhead or remove the claim from README |
+| # | Gap | Status |
+|---|---|---|
+| P2-1 | **`LeastConnections` falls back to random** | ✅ **Fixed** — `ConcurrentDictionary<string,int>` in-flight counter; `MinBy` selects the least-loaded upstream. |
+| P2-2 | **`Hashed` hashes pool name, not query name** | ✅ **Fixed** — hashes `query.Questions[0].Name`; pool name used only when no query name is available. |
+| P2-3 | **No rise/fall thresholds in health checker** | Open — single failure still marks a backend down. Add `RiseThreshold` / `FallThreshold` to `HealthCheckService`. |
+| P2-4 | **README claims Polly bulkhead; code does not have it** | Open — remove the claim from README or implement the bulkhead. |
 
 ### Priority 3 — Operational gaps (needed for production operations)
 
@@ -382,9 +386,9 @@
 | Upstream protocols | 6 | 3 | 50 % |
 | Rule match types | ~17 | 4 | 24 % |
 | Rule actions | ~20 | 6 | 30 % |
-| Load balancing strategies | 8 | 5 (2 broken) | 38 % (correct: 19 %) |
+| Load balancing strategies | 8 | 5 (all correct) | 63 % |
 | Health check types | 3 | 1 | 33 % |
-| Caching | Full | None | 0 % |
+| Caching | Full | Partial (positive, TTL-based, no negative caching) | 30 % |
 | Rate limiting | 6+ | 3 | 50 % |
 | PROXY Protocol | Full | Full (missing trusted-proxy ACL) | 90 % |
 | EDNS handling | Full | Partial | 50 % |

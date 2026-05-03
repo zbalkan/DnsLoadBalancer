@@ -15,6 +15,21 @@ global:
   maxConcurrentQueries: 10000
   maxDnsMessageSizeBytes: 4096
 
+  # ACL: set to your LAN prefix(es) to prevent use as an open resolver.
+  # Empty list (default) allows all sources — only safe on loopback / isolated networks.
+  # Example: ["192.168.0.0/16", "10.0.0.0/8", "127.0.0.1/32", "::1/128"]
+  allowedClients: []
+
+  # Refuse QTYPE=ANY queries to eliminate UDP reflection amplification.
+  refuseAnyQueries: true
+
+  # Return NXDOMAIN when an upstream resolves a name to a private/loopback address.
+  blockRebinding: true
+
+  # In-memory positive response cache (TTL-based expiry, lazy eviction).
+  enableCache: true
+  maxCacheSize: 10000
+
   dynamicBlocking:
     enabled: true
     queryThreshold: 100
@@ -24,19 +39,20 @@ listeners:
   # Plain DNS — clients on LAN connect directly (no PROXY Protocol expected)
   - name: "lan-udp"
     type: "UDP"
-    address: "0.0.0.0"
+    address: "127.0.0.53"
     port: 53
     proxyProtocol: "None"
 
   - name: "lan-tcp"
     type: "TCP"
-    address: "0.0.0.0"
+    address: "127.0.0.53"
     port: 53
     maxConnections: 1000
     proxyProtocol: "None"
 
   # Example: listener behind HAProxy with PROXY Protocol enabled.
-  # All connections arriving here MUST carry a PROXY Protocol v2 header.
+  # trustedProxies restricts which senders may inject a PROXY header —
+  # leave it empty only if the listener is not reachable from untrusted hosts.
   # HAProxy config: server dns1 127.0.0.1:5353 send-proxy-v2
   # - name: "haproxy-tcp"
   #   type: "TCP"
@@ -44,6 +60,7 @@ listeners:
   #   port: 5353
   #   maxConnections: 2000
   #   proxyProtocol: "Required"
+  #   trustedProxies: ["10.0.0.1/32", "10.0.0.2/32"]
 
 pools:
   - name: "doh-pool"

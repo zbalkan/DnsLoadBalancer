@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Net;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using ARSoft.Tools.Net.Dns;
 using DnsLoadBalancer.Configuration;
@@ -12,26 +13,30 @@ using Polly.Retry;
 namespace DnsLoadBalancer.Services;
 
 /// <summary>
-/// Rule engine and pool selector.
+/// Rule engine, pool selector, response cache, and security gate.
 ///
-/// POLLY 8 migration:
-///   v7 AsyncRetryPolicy / AsyncCircuitBreakerPolicy / BulkheadPolicy
-///   → v8 ResiliencePipeline{T} built with ResiliencePipelineBuilder{T}.
-///   Pipelines are built once at startup and are thread-safe for concurrent use.
+/// SECURITY CHECKS (evaluated in order on every inbound query):
+///   1. Global ACL  — drop if client IP is not in AllowedClients (when configured).
+///   2. ANY filter  — refuse QTYPE=ANY to block UDP amplification.
+///   3. DoS gate    — per-IP and per-rule rate limiting via DosMitigationService.
+///   4. Cache       — return cached response when available (positive answers only).
+///   5. Rule engine — first matching rule determines the action.
+///   6. Rebinding   — NXDOMAIN if upstream returns a private/loopback address.
 ///
-/// CONCURRENCY:
-///   _resolvers is a plain Dictionary built once in the constructor and
-///   subsequently only read — no concurrent writes occur after construction,
-///   so no ConcurrentDictionary is needed.
-///   _poolIndices uses long to survive int.MaxValue rollover (~2.1B calls).
-///   _regexCache uses ConcurrentDictionary because regex compilation is
-///   deferred until the first match on each pattern.
+/// CACHE:
+///   Simple ConcurrentDictionary keyed on "domain|qtype". Entries carry the
+///   original wire bytes and are re-parsed on each hit so that TTL decrement is
+///   applied without mutating cached state. Entries expire lazily on access;
+///   the cache is bounded by MaxCacheSize (new entries dropped when full).
 ///
-/// CONFIGUREAWAIT:
-///   This is a library-style service used from both ASP.NET (DoH listener)
-///   and non-ASP.NET (TCP/UDP listeners) contexts. ConfigureAwait(false) is
-///   applied to every await to avoid deadlocks in SynchronizationContext-
-///   bearing callers and to reduce unnecessary scheduler round-trips.
+/// LB STRATEGIES:
+///   All five strategies now function correctly.
+///   Hashed   — hashes the query name (previously hashed the pool name, which
+///              always returned the same upstream).
+///   LeastConnections — tracks actual in-flight count per upstream via an
+///              atomic ConcurrentDictionary counter (previously fell back to Random).
+///
+/// CONFIGUREAWAIT(false): Applied to every await.
 /// </summary>
 public sealed class LoadBalancer : ILoadBalancer
 {
@@ -41,11 +46,27 @@ public sealed class LoadBalancer : ILoadBalancer
 
     // Read-only after construction — plain Dictionary is correct here.
     private readonly Dictionary<string, IUpstreamResolver> _resolvers;
-
     private readonly Dictionary<string, ResiliencePipeline<DnsMessage?>> _pipelines;
 
     private readonly ConcurrentDictionary<string, long> _poolIndices = new();
     private readonly ConcurrentDictionary<string, Regex> _regexCache = new();
+
+    // In-flight counter per upstream name, used by LeastConnections.
+    private readonly ConcurrentDictionary<string, int> _inFlightCounts = new();
+
+    // ── Response cache ────────────────────────────────────────────────────
+
+    private sealed record CacheEntry(byte[] Wire, DateTimeOffset CachedAt, int MinTtlSeconds);
+    private readonly ConcurrentDictionary<string, CacheEntry> _cache = new();
+
+    // Reflect ARSoft's internal Encode() — same pattern used by DnsProcessor.
+    private static readonly MethodInfo _encodeMethod = typeof(DnsMessage)
+        .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+        .Single(m => m.Name == "Encode"
+            && m.GetParameters().Length == 0
+            && m.ReturnType == typeof(DnsRawPackage));
+
+    // ── Construction ─────────────────────────────────────────────────────
 
     public LoadBalancer(
         IOptions<DnsSettings> settings,
@@ -58,6 +79,11 @@ public sealed class LoadBalancer : ILoadBalancer
         _dosMitigation = dosMitigation;
 
         (_resolvers, _pipelines) = BuildUpstreams(httpClientFactory);
+
+        // Seed in-flight counters so LeastConnections never misses a key.
+        foreach (var pool in _settings.Pools)
+            foreach (var upstream in pool.Upstreams)
+                _inFlightCounts[upstream.Name] = 0;
     }
 
     // ── Upstream initialisation ───────────────────────────────────────────
@@ -90,8 +116,7 @@ public sealed class LoadBalancer : ILoadBalancer
                         _logger)
                 };
 
-                // Polly 8: ResiliencePipelineBuilder{T} composes strategies
-                // innermost-first (retry wraps circuit breaker wraps concurrency).
+                // Polly 8: innermost-first (retry wraps circuit breaker).
                 pipelines[upstream.Name] = new ResiliencePipelineBuilder<DnsMessage?>()
                     .AddCircuitBreaker(new CircuitBreakerStrategyOptions<DnsMessage?>
                     {
@@ -139,25 +164,48 @@ public sealed class LoadBalancer : ILoadBalancer
         DnsMessage query, IPEndPoint clientEndPoint)
     {
         if (query.Questions.Count == 0)
+            return null;
+
+        var domain = query.Questions[0].Name.ToString().ToLowerInvariant().TrimEnd('.');
+        var qtype  = query.Questions[0].RecordType;
+        var clientIp = clientEndPoint.Address;
+
+        // ── P1-1: Global ACL ──────────────────────────────────────────────
+        // Silent drop: returning null gives no information to scanners.
+        if (_settings.Global.AllowedClients.Count > 0
+            && !NetworkHelper.IsIpInCidrList(clientIp, _settings.Global.AllowedClients))
         {
+            _logger.LogWarning("ACL drop: {Ip} not in AllowedClients", clientIp);
             return null;
         }
 
-        var domain = query.Questions[0].Name.ToString().ToLowerInvariant().TrimEnd('.');
-        var clientIp = clientEndPoint.Address;
+        // ── P1-4: ANY query refusal (amplification protection) ────────────
+        if (_settings.Global.RefuseAnyQueries && qtype == RecordType.Any)
+        {
+            _logger.LogInformation("ANY refused from {Ip} (amplification protection)", clientIp);
+            return CreateResponse(query, ReturnCode.Refused);
+        }
 
+        // ── DoS gate ──────────────────────────────────────────────────────
         if (!_dosMitigation.IsAllowed(clientIp))
         {
             _logger.LogWarning("Query from {Ip} blocked by DoS protection", clientIp);
             return null;
         }
 
+        // ── Cache lookup ──────────────────────────────────────────────────
+        var cached = LookupCache(domain, qtype, query.TransactionID);
+        if (cached is not null)
+        {
+            _logger.LogDebug("Cache hit: {Domain} {Type}", domain, qtype);
+            return cached;
+        }
+
+        // ── Rule engine ───────────────────────────────────────────────────
         foreach (var rule in _settings.Rules)
         {
             if (!IsMatch(rule, domain, clientIp))
-            {
                 continue;
-            }
 
             if (!_dosMitigation.IsAllowed(clientIp, rule.Name))
             {
@@ -171,14 +219,12 @@ public sealed class LoadBalancer : ILoadBalancer
                 rule.Name, domain, clientIp);
 
             if (rule.DelayMilliseconds is > 0)
-            {
                 await Task.Delay(rule.DelayMilliseconds.Value).ConfigureAwait(false);
-            }
 
             switch (rule.Action.ToLowerInvariant())
             {
-                case "drop": return null;
-                case "refuse": return CreateResponse(query, ReturnCode.Refused);
+                case "drop":    return null;
+                case "refuse":  return CreateResponse(query, ReturnCode.Refused);
                 case "truncate":
                     var tc = CreateResponse(query, ReturnCode.NoError);
                     tc.IsTruncated = true;
@@ -186,38 +232,37 @@ public sealed class LoadBalancer : ILoadBalancer
 
                 case "spoof":
                     if (!string.IsNullOrEmpty(rule.SpoofIp))
-                    {
                         return CreateSpoofResponse(query, rule.SpoofIp);
-                    }
-
                     break;
 
                 case "forward":
-                    var target = _settings.Pools
-                        .FirstOrDefault(p => p.Name == rule.TargetPool);
+                    var target = _settings.Pools.FirstOrDefault(p => p.Name == rule.TargetPool);
                     if (target != null)
                     {
                         var response = await ForwardToPoolAsync(query, target, clientEndPoint)
                             .ConfigureAwait(false);
-                        response?.TransactionID = query.TransactionID;
+                        if (response is not null)
+                        {
+                            response.TransactionID = query.TransactionID;
+                            StoreCache(domain, qtype, response);
+                        }
                         return response;
                     }
-
                     break;
             }
         }
 
+        // ── Default pool ──────────────────────────────────────────────────
         var defaultPool = _settings.Pools.FirstOrDefault();
         if (defaultPool is null)
-        {
             return null;
-        }
 
         var defaultResponse = await ForwardToPoolAsync(query, defaultPool, clientEndPoint)
             .ConfigureAwait(false);
         if (defaultResponse is not null)
         {
             defaultResponse.TransactionID = query.TransactionID;
+            StoreCache(domain, qtype, defaultResponse);
         }
         return defaultResponse;
     }
@@ -227,7 +272,11 @@ public sealed class LoadBalancer : ILoadBalancer
     private async Task<DnsMessage?> ForwardToPoolAsync(
         DnsMessage query, PoolSettings pool, IPEndPoint originalClient)
     {
-        var upstream = GetNextUpstream(pool);
+        var queryName = query.Questions.Count > 0
+            ? query.Questions[0].Name.ToString().ToLowerInvariant().TrimEnd('.')
+            : string.Empty;
+
+        var upstream = GetNextUpstream(pool, queryName);
         if (upstream is null)
         {
             _logger.LogError("No healthy upstreams in pool {Pool}", pool.Name);
@@ -237,34 +286,63 @@ public sealed class LoadBalancer : ILoadBalancer
         var pipeline = _pipelines[upstream.Name];
         var resolver = _resolvers[upstream.Name];
 
-        return await pipeline.ExecuteAsync(async ct =>
-            await resolver.ResolveAsync(query, originalClient, ct).ConfigureAwait(false))
-            .ConfigureAwait(false);
+        // Track in-flight count for LeastConnections.  Increment before the
+        // pipeline; decrement unconditionally in finally.
+        _inFlightCounts.AddOrUpdate(upstream.Name, 1, (_, old) => old + 1);
+        try
+        {
+            var response = await pipeline.ExecuteAsync(async ct =>
+                await resolver.ResolveAsync(query, originalClient, ct).ConfigureAwait(false))
+                .ConfigureAwait(false);
+
+            // ── P1-3: DNS rebinding protection ────────────────────────────
+            if (response is not null
+                && _settings.Global.BlockRebinding
+                && ContainsPrivateAddress(response))
+            {
+                _logger.LogWarning(
+                    "Rebinding blocked: {Domain} resolved to a private/loopback address",
+                    queryName);
+                return CreateResponse(query, ReturnCode.NxRCode);
+            }
+
+            return response;
+        }
+        finally
+        {
+            _inFlightCounts.AddOrUpdate(upstream.Name, 0,
+                (_, old) => old > 0 ? old - 1 : 0);
+        }
     }
 
     // ── Upstream selection ────────────────────────────────────────────────
 
-    private UpstreamSettings? GetNextUpstream(PoolSettings pool)
+    private UpstreamSettings? GetNextUpstream(PoolSettings pool, string queryName = "")
     {
         var healthy = pool.Upstreams
             .Where(u => u.IsHealthy)
             .ToList();
 
         if (healthy.Count == 0)
-        {
             return null;
-        }
 
         return pool.Strategy switch
         {
             LoadBalancingStrategy.WeightedRoundRobin => GetWeightedNext(healthy),
-            LoadBalancingStrategy.Random => healthy[Random.Shared.Next(healthy.Count)],
+            LoadBalancingStrategy.Random             => healthy[Random.Shared.Next(healthy.Count)],
+
+            // Select the upstream with the fewest in-flight queries.
             LoadBalancingStrategy.LeastConnections =>
-                // Polly 8 ConcurrencyLimiter exposes no public availability count;
-                // proxy via a per-upstream active counter until the roadmap adds EMA RTT.
-                healthy[Random.Shared.Next(healthy.Count)], // fallback to random
+                healthy.MinBy(u => _inFlightCounts.GetValueOrDefault(u.Name, 0))!,
+
+            // Hash the query name so the same domain always routes to the same
+            // upstream (cache-affinity). Falls back to pool-name hash when the
+            // query name is unavailable (e.g. health-check calls).
             LoadBalancingStrategy.Hashed =>
-                healthy[Math.Abs(pool.Name.GetHashCode()) % healthy.Count],
+                healthy[Math.Abs(
+                    (queryName.Length > 0 ? queryName : pool.Name).GetHashCode()
+                ) % healthy.Count],
+
             _ => // RoundRobin
                 healthy[(int)(_poolIndices.AddOrUpdate(
                     pool.Name, 0L, (_, old) => old + 1L) % healthy.Count)]
@@ -275,18 +353,13 @@ public sealed class LoadBalancer : ILoadBalancer
     {
         var total = healthy.Sum(u => u.Weight);
         if (total <= 0)
-        {
             return healthy[Random.Shared.Next(healthy.Count)];
-        }
 
         int rng = Random.Shared.Next(total), cumulative = 0;
         foreach (var u in healthy)
         {
             cumulative += u.Weight;
-            if (rng < cumulative)
-            {
-                return u;
-            }
+            if (rng < cumulative) return u;
         }
         return healthy[0];
     }
@@ -299,13 +372,9 @@ public sealed class LoadBalancer : ILoadBalancer
         {
             var pat = rule.MatchDomain.ToLowerInvariant();
             var matched = pat.StartsWith("*.", StringComparison.Ordinal)
-                ? domain == pat[2..] || domain.EndsWith("." + pat[2..],
-                      StringComparison.Ordinal)
+                ? domain == pat[2..] || domain.EndsWith("." + pat[2..], StringComparison.Ordinal)
                 : domain == pat;
-            if (!matched)
-            {
-                return false;
-            }
+            if (!matched) return false;
         }
 
         if (!string.IsNullOrEmpty(rule.MatchRegex))
@@ -323,60 +392,103 @@ public sealed class LoadBalancer : ILoadBalancer
                     rule.MatchRegex, domain);
                 return false;
             }
-            if (!matched)
-            {
-                return false;
-            }
+            if (!matched) return false;
         }
 
-        if (!string.IsNullOrEmpty(rule.MatchClientSubnet))
+        if (!string.IsNullOrEmpty(rule.MatchClientSubnet)
+            && !NetworkHelper.IsIpInCidr(clientIp, rule.MatchClientSubnet))
         {
-            if (!IsIpInSubnet(clientIp, rule.MatchClientSubnet))
-            {
-                return false;
-            }
+            return false;
         }
 
         return true;
     }
 
-    private static bool IsIpInSubnet(IPAddress ip, string cidr)
+    // ── Rebinding protection helper ───────────────────────────────────────
+
+    private static bool ContainsPrivateAddress(DnsMessage response)
     {
+        foreach (var record in response.AnswerRecords)
+        {
+            if (record is ARecord a && NetworkHelper.IsPrivateAddress(a.Address))
+                return true;
+            if (record is AaaaRecord aaaa && NetworkHelper.IsPrivateAddress(aaaa.Address))
+                return true;
+        }
+        return false;
+    }
+
+    // ── Response cache ────────────────────────────────────────────────────
+
+    private DnsMessage? LookupCache(string domain, RecordType qtype, ushort transactionId)
+    {
+        if (!_settings.Global.EnableCache) return null;
+
+        var key = CacheKey(domain, qtype);
+        if (!_cache.TryGetValue(key, out var entry)) return null;
+
+        var elapsed   = (DateTimeOffset.UtcNow - entry.CachedAt).TotalSeconds;
+        var remaining = (int)(entry.MinTtlSeconds - elapsed);
+
+        if (remaining <= 0)
+        {
+            _cache.TryRemove(key, out _);
+            return null;
+        }
+
+        // Parse fresh copy from stored wire bytes; never mutate cached bytes.
+        var msg = DnsMessage.Parse(entry.Wire);
+        if (msg is null) return null;
+
+        msg.TransactionID = transactionId;
+
+        // Clamp each record's TTL to the remaining cache lifetime.
+        foreach (var r in msg.AnswerRecords)
+            r.TimeToLive = Math.Min(r.TimeToLive, remaining);
+        foreach (var r in msg.AuthorityRecords)
+            r.TimeToLive = Math.Min(r.TimeToLive, remaining);
+
+        return msg;
+    }
+
+    private void StoreCache(string domain, RecordType qtype, DnsMessage response)
+    {
+        if (!_settings.Global.EnableCache) return;
+        if (response.ReturnCode != ReturnCode.NoError) return;
+        if (response.AnswerRecords.Count == 0) return;
+
+        var minTtl = response.AnswerRecords
+            .Select(r => r.TimeToLive)
+            .Where(t => t > 0)
+            .DefaultIfEmpty(0)
+            .Min();
+
+        if (minTtl <= 0) return;
+
+        // Simple size cap: skip storing when full.  Existing entries age out by TTL.
+        if (_cache.Count >= _settings.Global.MaxCacheSize) return;
+
         try
         {
-            // Delegate to ARSoft's DnsClientBase.IsIpInSubnet equivalent via
-            // parsing the CIDR manually — ARSoft does not expose a public CIDR utility,
-            // but its IpAddressExtensions provides IsInSubnet in some versions.
-            var parts = cidr.Split('/');
-            var net = IPAddress.Parse(parts[0]);
-            var prefix = int.Parse(parts[1]);
-            var ipB = ip.GetAddressBytes();
-            var netB = net.GetAddressBytes();
-            if (ipB.Length != netB.Length)
-            {
-                return false;
-            }
-
-            int full = prefix / 8, rem = prefix % 8;
-            for (var i = 0; i < full; i++)
-            {
-                if (ipB[i] != netB[i])
-                {
-                    return false;
-                }
-            }
-
-            if (rem > 0)
-            {
-                var mask = (byte)(0xFF << (8 - rem));
-                if ((ipB[full] & mask) != (netB[full] & mask))
-                {
-                    return false;
-                }
-            }
-            return true;
+            var wire = EncodeMessage(response);
+            _cache[CacheKey(domain, qtype)] = new CacheEntry(wire, DateTimeOffset.UtcNow, minTtl);
         }
-        catch { return false; }
+        catch (Exception ex)
+        {
+            _logger.LogDebug(ex, "Cache store failed for {Domain}", domain);
+        }
+    }
+
+    private static string CacheKey(string domain, RecordType qtype) =>
+        $"{domain}|{(int)qtype}";
+
+    private static byte[] EncodeMessage(DnsMessage msg)
+    {
+        var raw = (DnsRawPackage)_encodeMethod.Invoke(msg, null)!;
+        var seg = raw.ToArraySegment(includeLengthHeader: false);
+        var data = new byte[seg.Count];
+        Buffer.BlockCopy(seg.Array!, seg.Offset, data, 0, seg.Count);
+        return data;
     }
 
     // ── Response builders ─────────────────────────────────────────────────
@@ -385,28 +497,22 @@ public sealed class LoadBalancer : ILoadBalancer
     {
         var r = new DnsMessage
         {
-            TransactionID = query.TransactionID,
-            IsQuery = false,
-            ReturnCode = code,
-            OperationCode = query.OperationCode
+            TransactionID  = query.TransactionID,
+            IsQuery        = false,
+            ReturnCode     = code,
+            OperationCode  = query.OperationCode
         };
         if (query.Questions.Count > 0)
-        {
             r.Questions.Add(query.Questions[0]);
-        }
 
-        // Preserve EDNS0 OPT record from the query using ARSoft's OptRecord.
-        // Without this, clients that sent a large UdpPayloadSize declaration
-        // receive a response that appears to come from a pre-EDNS resolver,
-        // causing retries or truncation even when the response fits.
         var queryOpt = query.AdditionalRecords.OfType<OptRecord>().FirstOrDefault();
         if (queryOpt is not null)
         {
             r.AdditionalRecords.Add(new OptRecord
             {
                 UdpPayloadSize = queryOpt.UdpPayloadSize,
-                IsDnsSecOk = queryOpt.IsDnsSecOk,
-                Version = 0,
+                IsDnsSecOk     = queryOpt.IsDnsSecOk,
+                Version        = 0,
             });
         }
 
@@ -418,9 +524,7 @@ public sealed class LoadBalancer : ILoadBalancer
         var r = CreateResponse(query, ReturnCode.NoError);
         var q = query.Questions[0];
         if (!IPAddress.TryParse(spoofIp, out var ip))
-        {
             return r;
-        }
 
         if (ip.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork
             && q.RecordType == RecordType.A)
@@ -436,11 +540,11 @@ public sealed class LoadBalancer : ILoadBalancer
         return r;
     }
 
+    // ── Health status ─────────────────────────────────────────────────────
+
     public void UpdateUpstreamStatus(string name, bool isHealthy)
     {
         foreach (var pool in _settings.Pools)
-        {
             pool.Upstreams.FirstOrDefault(u => u.Name == name)?.IsHealthy = isHealthy;
-        }
     }
 }
