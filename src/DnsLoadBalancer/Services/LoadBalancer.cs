@@ -197,8 +197,10 @@ public sealed class LoadBalancer : ILoadBalancer
                         .FirstOrDefault(p => p.Name == rule.TargetPool);
                     if (target != null)
                     {
-                        return await ForwardToPoolAsync(query, target, clientEndPoint)
+                        var response = await ForwardToPoolAsync(query, target, clientEndPoint)
                             .ConfigureAwait(false);
+                        response?.TransactionID = query.TransactionID;
+                        return response;
                     }
 
                     break;
@@ -206,10 +208,18 @@ public sealed class LoadBalancer : ILoadBalancer
         }
 
         var defaultPool = _settings.Pools.FirstOrDefault();
-        return defaultPool is null
-            ? null
-            : await ForwardToPoolAsync(query, defaultPool, clientEndPoint)
-                .ConfigureAwait(false);
+        if (defaultPool is null)
+        {
+            return null;
+        }
+
+        var defaultResponse = await ForwardToPoolAsync(query, defaultPool, clientEndPoint)
+            .ConfigureAwait(false);
+        if (defaultResponse is not null)
+        {
+            defaultResponse.TransactionID = query.TransactionID;
+        }
+        return defaultResponse;
     }
 
     // ── Pool forwarding ───────────────────────────────────────────────────

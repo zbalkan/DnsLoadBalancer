@@ -96,8 +96,10 @@ public sealed class DnsProcessor
     internal static class DnsMessageEncoding
     {
         private static readonly MethodInfo EncodeMethod = typeof(DnsMessage)
-            .GetMethod("Encode", BindingFlags.Instance | BindingFlags.NonPublic)
-            ?? throw new InvalidOperationException("DnsMessage.Encode method not found.");
+            .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
+            .Single(m => m.Name == "Encode"
+                && m.GetParameters().Length == 0
+                && m.ReturnType == typeof(DnsRawPackage));
 
         public static byte[] EncodeToArray(DnsMessage message)
         {
