@@ -13,6 +13,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <None Include="DnsLoadBalancer.Tests\DnsLoadBalancer.Tests.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!--
       ARSoft.Tools.Net 4.x — DNS message parsing/serialisation, DnsClient (UDP/TCP),
       full record types, DNSSEC, EDNS0 OptRecord.
@@ -35,6 +39,11 @@
 
     <!-- Config -->
     <PackageReference Include="YamlDotNet" Version="17.1.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Remove="DnsLoadBalancer.Tests\**\*.cs" />
+    <Compile Remove="DnsLoadBalancer.Tests\obj\**\*.cs" />
   </ItemGroup>
 
 </Project>
