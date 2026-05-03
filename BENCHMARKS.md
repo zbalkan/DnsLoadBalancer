@@ -57,11 +57,39 @@ DnsLoadBalancer trades some of this raw speed for:
 Component benchmarks tell you *what* is expensive; end-to-end benchmarks tell
 you how much QPS each service can sustain under real network conditions.
 
+### Bind address: 127.0.0.53
+
+Binding to `127.0.0.53:53` (the address systemd-resolved occupies by default on
+Ubuntu / Debian) produces the most realistic numbers because:
+
+- Both DnsLoadBalancer and dnsdist run on the **standard DNS port** (53), so
+  there is no port-mapping overhead and dnsperf uses default flags.
+- The loopback address eliminates NIC, switch, and firewall variability.
+- It mirrors the actual deployment shape when DnsLoadBalancer is used as a
+  drop-in stub resolver.
+
+**Prerequisite — release 127.0.0.53 from systemd-resolved:**
+
+```bash
+# Disable the stub listener; resolved keeps running for other purposes.
+sudo mkdir -p /etc/systemd/resolved.conf.d
+sudo tee /etc/systemd/resolved.conf.d/no-stub.conf <<'EOF'
+[Resolve]
+DNSStubListener=no
+EOF
+sudo systemctl restart systemd-resolved
+
+# Verify the port is now free:
+sudo ss -ulnp | grep ':53 '
+```
+
+Restore with `sudo rm /etc/systemd/resolved.conf.d/no-stub.conf && sudo systemctl restart systemd-resolved`.
+
 ### Prerequisites
 
 ```bash
 # Ubuntu / Debian
-sudo apt install dnsperf          # or: apt install bind9-dnsutils
+sudo apt install dnsperf
 
 # macOS
 brew install dnsperf
@@ -79,18 +107,39 @@ mail.example.com MX
 www.example.com A
 ```
 
-### Step 1 — Baseline: DnsLoadBalancer on UDP port 5353
+### Step 1 — Baseline: DnsLoadBalancer on 127.0.0.53:53
 
-Start DnsLoadBalancer with a minimal config that forwards to a local resolver
-(`127.0.0.1:53`) so the upstream latency is negligible.
+Configure `appsettings.yaml` to listen on `127.0.0.53` and forward to a local
+upstream (e.g., `8.8.8.8:53`) so upstream latency is constant across both runs.
+
+```yaml
+listeners:
+  - name: udp-loopback
+    type: UDP
+    address: "127.0.0.53"
+    port: 53
+  - name: tcp-loopback
+    type: TCP
+    address: "127.0.0.53"
+    port: 53
+
+pools:
+  - name: default
+    strategy: RoundRobin
+    upstreams:
+      - name: google-dns
+        address: "8.8.8.8"
+        port: 53
+        protocol: UDP
+```
 
 ```bash
-# In one terminal:
+# Binding port 53 requires elevated privileges:
 cd src/DnsLoadBalancer
-dotnet run -c Release
+sudo dotnet run -c Release
 
 # In another terminal:
-dnsperf -s 127.0.0.1 -p 5353 -d queries.txt -l 30 -c 20 -Q 50000
+dnsperf -s 127.0.0.53 -d queries.txt -l 30 -c 20 -Q 50000
 ```
 
 | dnsperf flag | Meaning |
@@ -99,20 +148,20 @@ dnsperf -s 127.0.0.1 -p 5353 -d queries.txt -l 30 -c 20 -Q 50000
 | `-c 20` | 20 concurrent clients |
 | `-Q 50000` | Target 50 000 QPS |
 
-### Step 2 — Comparison: dnsdist on UDP port 5353
+### Step 2 — Comparison: dnsdist on 127.0.0.53:53
 
 Install dnsdist (≥ 1.8) and create a minimal config:
 
 ```lua
 -- /etc/dnsdist/dnsdist.conf
-addLocal("0.0.0.0:5353", {reusePort=true})
-newServer({address="127.0.0.1:53"})
+addLocal("127.0.0.53:53", {reusePort=true})
+newServer({address="8.8.8.8:53"})
 ```
 
 ```bash
 sudo dnsdist --supervised --disable-syslog -C /etc/dnsdist/dnsdist.conf
 
-dnsperf -s 127.0.0.1 -p 5353 -d queries.txt -l 30 -c 20 -Q 50000
+dnsperf -s 127.0.0.53 -d queries.txt -l 30 -c 20 -Q 50000
 ```
 
 ### Step 3 — Rule-matching comparison
