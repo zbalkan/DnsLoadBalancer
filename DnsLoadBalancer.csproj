@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <Deterministic>true</Deterministic>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <!-- Enforce ConfigureAwait(false) in non-ASP.NET code -->
+    <EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!--
+      ARSoft.Tools.Net 4.x — DNS message parsing/serialisation, DnsClient (UDP/TCP),
+      full record types, DNSSEC, EDNS0 OptRecord.
+    -->
+    <PackageReference Include="ARSoft.Tools.Net" Version="3.6.1" />
+
+    <!--
+      Polly 8.x — ResiliencePipeline replaces the v7 AsyncPolicy family.
+      Retry, circuit breaker, and concurrency limiter (bulkhead) are all
+      built into the core package. The v7 shim is NOT included; all code
+      uses the new ResiliencePipelineBuilder<T> API.
+    -->
+    <PackageReference Include="Polly" Version="8.6.6" />
+    <PackageReference Include="Polly.Core" Version="8.6.6" />
+
+    <!-- Serilog -->
+    <PackageReference Include="Serilog.AspNetCore" Version="10.0.0" />
+    <PackageReference Include="Serilog.Enrichers.Thread" Version="4.0.0" />
+    <PackageReference Include="Serilog.Enrichers.Process" Version="3.0.0" />
+
+    <!-- Config -->
+    <PackageReference Include="YamlDotNet" Version="17.1.0" />
+  </ItemGroup>
+
+</Project>

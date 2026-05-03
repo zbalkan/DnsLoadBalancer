@@ -1,0 +1,98 @@
+# DnsLoadBalancer — reference configuration
+# Scenario: UDP/TCP inbound (plain DNS), DoH outbound (encrypted upstream)
+#
+# PROXY Protocol modes:
+#   None     — no PROXY Protocol (default)
+#   Optional — parse header if present; fall back to connection IP
+#   Required — reject connections without a valid PROXY Protocol v2 header
+#
+# SECURITY: Never store certificate passwords in this file in production.
+#           Use environment variables or a secrets manager.
+
+global:
+  healthCheckIntervalSeconds: 30
+  defaultTimeoutMilliseconds: 2000
+  maxConcurrentQueries: 10000
+  maxDnsMessageSizeBytes: 4096
+
+  dynamicBlocking:
+    enabled: true
+    queryThreshold: 100
+    blockDurationMinutes: 10
+
+listeners:
+  # Plain DNS — clients on LAN connect directly (no PROXY Protocol expected)
+  - name: "lan-udp"
+    type: "UDP"
+    address: "0.0.0.0"
+    port: 53
+    proxyProtocol: "None"
+
+  - name: "lan-tcp"
+    type: "TCP"
+    address: "0.0.0.0"
+    port: 53
+    maxConnections: 1000
+    proxyProtocol: "None"
+
+  # Example: listener behind HAProxy with PROXY Protocol enabled.
+  # All connections arriving here MUST carry a PROXY Protocol v2 header.
+  # HAProxy config: server dns1 127.0.0.1:5353 send-proxy-v2
+  # - name: "haproxy-tcp"
+  #   type: "TCP"
+  #   address: "127.0.0.1"
+  #   port: 5353
+  #   maxConnections: 2000
+  #   proxyProtocol: "Required"
+
+pools:
+  - name: "doh-pool"
+    strategy: "WeightedRoundRobin"
+    upstreams:
+      # DoH upstreams — all traffic encrypted via HTTPS/HTTP2
+      # useProxyProtocol: true → sends X-Forwarded-For header with real client IP
+      # (DoH equivalent of PROXY Protocol; supported by enterprise DoH endpoints)
+      - name: "cloudflare-doh"
+        address: "https://1.1.1.1/dns-query"
+        protocol: "DoH"
+        weight: 3
+        useProxyProtocol: true
+        healthCheck:
+          type: "DNS"
+          domain: "example.com"
+
+      - name: "quad9-doh"
+        address: "https://9.9.9.9/dns-query"
+        protocol: "DoH"
+        weight: 2
+        useProxyProtocol: true
+        healthCheck:
+          type: "DNS"
+          domain: "example.com"
+
+  # Example: dnsdist backend pool with full PROXY Protocol v2 (TCP+UDP)
+  # dnsdist config: addLocal("0.0.0.0:53", {useProxyProtocol=true})
+  # - name: "dnsdist-pool"
+  #   strategy: "RoundRobin"
+  #   upstreams:
+  #     - name: "dnsdist-1"
+  #       address: "10.0.0.10"
+  #       port: 5300
+  #       protocol: "TCP"
+  #       useProxyProtocol: true   # sends PROXY v2 header; dnsdist reads real client IP
+  #     - name: "dnsdist-2"
+  #       address: "10.0.0.11"
+  #       port: 5300
+  #       protocol: "TCP"
+  #       useProxyProtocol: true
+
+rules:
+  - name: "block-malicious"
+    matchDomain: "*.malware.example"
+    action: "Refuse"
+
+  - name: "route-internal"
+    matchClientSubnet: "192.168.1.0/24"
+    matchDomain: "*.internal.corp"
+    action: "Forward"
+    targetPool: "doh-pool"
