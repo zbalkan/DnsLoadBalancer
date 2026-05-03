@@ -13,7 +13,10 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <None Include="DnsLoadBalancer.Tests\DnsLoadBalancer.Tests.csproj" />
+    <Compile Remove="DnsLoadBalancer.Tests\**" />
+    <Content Remove="DnsLoadBalancer.Tests\**" />
+    <EmbeddedResource Remove="DnsLoadBalancer.Tests\**" />
+    <None Remove="DnsLoadBalancer.Tests\**" />
   </ItemGroup>
 
   <ItemGroup>
@@ -39,11 +42,6 @@
 
     <!-- Config -->
     <PackageReference Include="YamlDotNet" Version="17.1.0" />
-  </ItemGroup>
-
-  <ItemGroup>
-    <Compile Remove="DnsLoadBalancer.Tests\**\*.cs" />
-    <Compile Remove="DnsLoadBalancer.Tests\obj\**\*.cs" />
   </ItemGroup>
 
 </Project>

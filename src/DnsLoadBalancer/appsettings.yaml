@@ -86,13 +86,13 @@ pools:
   #       protocol: "TCP"
   #       useProxyProtocol: true
 
-rules:
-  - name: "block-malicious"
-    matchDomain: "*.malware.example"
-    action: "Refuse"
+# rules:
+#   - name: "block-malicious"
+#     matchDomain: "*.malware.example"
+#     action: "Refuse"
 
-  - name: "route-internal"
-    matchClientSubnet: "192.168.1.0/24"
-    matchDomain: "*.internal.corp"
-    action: "Forward"
-    targetPool: "doh-pool"
+#   - name: "route-internal"
+#     matchClientSubnet: "192.168.1.0/24"
+#     matchDomain: "*.internal.corp"
+#     action: "Forward"
+#     targetPool: "doh-pool"

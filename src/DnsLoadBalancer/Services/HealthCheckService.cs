@@ -81,7 +81,12 @@ public sealed class HealthCheckService : BackgroundService
             {
                 // ARSoft DnsClient for the probe; separate instance per call
                 // so health checks don't share state with production traffic.
-                var client = new DnsClient(IPAddress.Parse(upstream.Address), 2000);
+                if (!TryGetUpstreamIpAddress(upstream.Address, out var upstreamIp))
+                {
+                    return false;
+                }
+
+                var client = new DnsClient(upstreamIp!, 2000);
                 var name = DomainName.Parse(upstream.HealthCheck.Domain);
 
                 var response = await client
@@ -95,5 +100,23 @@ public sealed class HealthCheckService : BackgroundService
         }
         catch (OperationCanceledException) { throw; }
         catch { return false; }
+    }
+
+    private static bool TryGetUpstreamIpAddress(string address, out IPAddress? ipAddress)
+    {
+        if (IPAddress.TryParse(address, out ipAddress))
+        {
+            return true;
+        }
+
+        if (Uri.TryCreate(address, UriKind.Absolute, out var uri)
+            && !string.IsNullOrWhiteSpace(uri.Host)
+            && IPAddress.TryParse(uri.Host, out ipAddress))
+        {
+            return true;
+        }
+
+        ipAddress = IPAddress.None;
+        return false;
     }
 }
