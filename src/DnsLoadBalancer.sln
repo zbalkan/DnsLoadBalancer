@@ -7,6 +7,8 @@ Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer", "DnsLoadB
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer.Tests", "DnsLoadBalancer.Tests\DnsLoadBalancer.Tests.csproj", "{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer.Benchmarks", "DnsLoadBalancer.Benchmarks\DnsLoadBalancer.Benchmarks.csproj", "{B7F3A2C1-8E4D-4F9B-A5C3-2D1E6F8B9A0C}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -21,6 +23,9 @@ Global
 		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Release|Any CPU.Build.0 = Release|Any CPU
+		{B7F3A2C1-8E4D-4F9B-A5C3-2D1E6F8B9A0C}.Debug|Any CPU.ActiveCfg = Release|Any CPU
+		{B7F3A2C1-8E4D-4F9B-A5C3-2D1E6F8B9A0C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{B7F3A2C1-8E4D-4F9B-A5C3-2D1E6F8B9A0C}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
