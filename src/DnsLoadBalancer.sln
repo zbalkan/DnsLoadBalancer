@@ -1,9 +1,11 @@
 ﻿
 Microsoft Visual Studio Solution File, Format Version 12.00
-# Visual Studio Version 17
-VisualStudioVersion = 17.14.37216.2 d17.14
+# Visual Studio Version 18
+VisualStudioVersion = 18.5.11723.231 stable
 MinimumVisualStudioVersion = 10.0.40219.1
-Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer", "DnsLoadBalancer/DnsLoadBalancer.csproj", "{4E044D07-C73E-9B39-DA34-13445882C02A}"
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer", "DnsLoadBalancer\DnsLoadBalancer.csproj", "{4E044D07-C73E-9B39-DA34-13445882C02A}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer.Tests", "DnsLoadBalancer.Tests\DnsLoadBalancer.Tests.csproj", "{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -15,6 +17,10 @@ Global
 		{4E044D07-C73E-9B39-DA34-13445882C02A}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{4E044D07-C73E-9B39-DA34-13445882C02A}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{4E044D07-C73E-9B39-DA34-13445882C02A}.Release|Any CPU.Build.0 = Release|Any CPU
+		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
