@@ -4,7 +4,12 @@
 **DnsLoadBalancer version baseline:** current `master` branch
 
 > **Implementation note (2025-05):** All Priority 1 security issues and both
-> Priority 2 correctness bugs have been resolved.  Items marked ✅ **fixed**
+> Priority 2 correctness bugs have been resolved. Three RFC 5625 (*DNS Proxy
+> Implementation Guidelines*) compliance gaps have been addressed: EDNS0 option
+> transparency (§7 MUST), automatic UDP→TCP retry on TC=1 (§5 SHOULD), and
+> automatic UDP response size capping against the client's EDNS0 payload limit
+> (§4.3 SHOULD). The response cache has been upgraded from a bounded
+> `ConcurrentDictionary` to a SIEVE eviction cache. Items marked ✅ **fixed**
 > below were addressed in the same branch as this document.
 
 ---
@@ -114,7 +119,7 @@
 | Lua custom | ✅ Full Lua function | ❌ Not present | |
 | Order (priority groups) | ✅ `order` field on `newServer()` | ❌ Not present | Primary/secondary tiers within one pool |
 
-**Gap summary:** The `Hashed` strategy in DnsLoadBalancer is incorrectly implemented for its intended purpose — hashing the pool name rather than the query name means it always picks the same upstream, which is effectively a sticky "first" selection, not content-addressed routing. `LeastConnections` silently falls back to random. Both need fixing before they can be relied upon operationally.
+**Gap summary:** All five implemented strategies are now correct. The remaining gaps are `fastestServer` (RTT-based selection), consistent hash on source IP (sticky sessions per client), `firstAvailable` (primary/fallback), priority groups, and Lua custom selection.
 
 ---
 
@@ -141,19 +146,19 @@
 
 | Feature | dnsdist | DnsLoadBalancer | Notes |
 |---|---|---|---|
-| DNS response cache | ✅ `newPacketCache()`, sharded, lock-free | ❌ Not implemented (Phase 2 roadmap) | **Critical gap** — every query hits an upstream |
-| TTL management (min/max) | ✅ `minTTL`, `maxTTL`, `temporaryFailureTTL` | ❌ Not applicable | |
-| Negative caching (RFC 2308) | ✅ NXDOMAIN + NODATA caching | ❌ Not applicable | |
-| Serve-stale (RFC 8767) | ✅ `staleTTL` — serve expired entries on upstream failure | ❌ Not applicable | |
-| ECS-aware cache sharding | ✅ Separate entries per ECS prefix | ❌ Not applicable | |
-| DNSSEC-aware cache keying | ✅ DO + CD bits in cache key | ❌ Not applicable | |
-| Cache warming on startup | ✅ Persist/restore from file | ❌ Not applicable | |
-| Per-pool cache | ✅ Each pool can have its own cache | ❌ Not applicable | |
+| DNS response cache | ✅ `newPacketCache()`, sharded, lock-free | ✅ **fixed** `DnsResponseCache` — SIEVE eviction, wire-byte storage, lazy TTL expiry | dnsdist: sharded for multi-core scale; DnsLB: single lock (sufficient up to ~10 K QPS) |
+| TTL management (min/max) | ✅ `minTTL`, `maxTTL`, `temporaryFailureTTL` | ⚠️ Minimum TTL respected (entry keyed on smallest record TTL); no configurable max cap | |
+| Negative caching (RFC 2308) | ✅ NXDOMAIN + NODATA caching | ❌ Positive responses only | Negative caching reduces upstream load for NXDOMAINs |
+| Serve-stale (RFC 8767) | ✅ `staleTTL` — serve expired entries on upstream failure | ❌ Not present | |
+| ECS-aware cache sharding | ✅ Separate entries per ECS prefix | ❌ Not present | |
+| DNSSEC-aware cache keying | ✅ DO + CD bits in cache key | ❌ Not present | DNSSEC-aware and unaware clients share cache entries |
+| Cache warming on startup | ✅ Persist/restore from file | ❌ Not present | |
+| Per-pool cache | ✅ Each pool can have its own cache | ❌ Not present | |
 | Request coalescing | ✅ Implicit via cache: misses deduplicated | ❌ Planned (Phase 2) | |
-| Cache hit/miss rules | ✅ `getCacheHit()`, `setCacheMiss()` as rule predicates | ❌ Not applicable | |
-| Cache statistics | ✅ Per-cache hit rate, size, TTL distribution | ❌ Not applicable | |
+| Cache hit/miss rules | ✅ `getCacheHit()`, `setCacheMiss()` as rule predicates | ❌ Not present | |
+| Cache statistics | ✅ Per-cache hit rate, size, TTL distribution | ❌ Not present | |
 
-**Gap summary:** The absence of caching is the single largest functional gap. Every query DnsLoadBalancer receives results in a full upstream round trip; dnsdist can answer the majority of queries from memory for popular domains. This affects both throughput and upstream server load.
+**Gap summary:** A SIEVE-eviction cache now exists for positive responses, eliminating the most critical gap. Remaining gaps are negative caching (NXDOMAIN/NODATA still hit upstream), serve-stale, ECS-aware and DNSSEC-aware cache keying, and cache statistics. The single-lock SIEVE is sufficient for moderate QPS; sharding would be needed beyond ~10 K concurrent cache operations.
 
 ---
 
@@ -186,11 +191,11 @@
 | Outbound v2 (TCP upstream) | ✅ `addProxyProtocolValue()` | ✅ `ProxyProtocolWriter.WriteToStreamAsync()` | |
 | Outbound v2 (UDP upstream) | ✅ | ✅ `ProxyProtocolWriter.PrependToDatagram()` | |
 | DoH: X-Forwarded-For | ✅ `setHTTPResponseHeaders` / proxy mode | ✅ `X-Forwarded-For` header on DoH upstream | |
-| Trusted proxy ACL | ✅ `setProxyProtocolACL({"127.0.0.0/8"})` — only accept from trusted sources | ❌ Not present | **Gap:** DnsLoadBalancer parses PROXY headers from any client in Optional/Required mode without verifying the sender is a trusted proxy |
+| Trusted proxy ACL | ✅ `setProxyProtocolACL({"127.0.0.0/8"})` — only accept from trusted sources | ✅ **fixed** `ListenerSettings.TrustedProxies` — PROXY header silently ignored from unlisted senders in UDP, TCP, and DoT listeners | |
 | Custom TLV values | ✅ `addProxyProtocolValue(type, value)` | ❌ Not present | Vendor-specific extensions in the PROXY header |
 | v1 (text format) | ✅ | ❌ v2 binary only | |
 
-**Gap summary:** The missing trusted-proxy ACL is a security concern: without it, any client can send a spoofed PROXY header and impersonate an arbitrary source IP in Optional or Required mode. This should be addressed in Phase 1.
+**Gap summary:** PROXY Protocol support is now complete for all production use cases. Minor remaining gaps are v1 text format (legacy, rarely used in new deployments) and custom TLV values (vendor-specific extensions).
 
 ---
 
@@ -198,8 +203,8 @@
 
 | Feature | dnsdist | DnsLoadBalancer | Notes |
 |---|---|---|---|
-| OPT record propagation | ✅ Full forwarding | ✅ OPT copied on forward, echoed on synthetic responses | |
-| Buffer size (UdpPayloadSize) | ✅ Settable per frontend / globally | ✅ Echoed from client query | |
+| OPT record propagation | ✅ Full forwarding | ✅ **fixed** OPT copied wholesale (all EDNS0 options including ECS, Cookies, NSID, CHAIN); echoed on synthetic responses | Previously only `UdpPayloadSize`, `IsDnsSecOk`, `Version` were copied — unknown options were silently dropped (RFC 5625 §7 MUST) |
+| Buffer size (UdpPayloadSize) | ✅ Settable per frontend / globally | ✅ **fixed** Client's advertised size enforced on UDP responses; TC=1 set if exceeded | Previously not enforced (RFC 5625 §4.3 SHOULD) |
 | DO bit preservation | ✅ | ✅ Passed through | |
 | ECS add (inject source IP) | ✅ `useClientSubnet=true` on backend | ❌ Not present | Useful for geo-aware upstream resolution |
 | ECS strip (privacy) | ✅ `disableECS=true` on backend | ❌ Planned (Phase 6) | |
@@ -227,7 +232,7 @@
 
 | Feature | dnsdist | DnsLoadBalancer | Notes |
 |---|---|---|---|
-| Global inbound ACL | ✅ `setACL({"0.0.0.0/0"})` — default deny all but localhost | ❌ Planned (Phase 1) | **Critical gap:** DnsLB is an open resolver by default |
+| Global inbound ACL | ✅ `setACL({"0.0.0.0/0"})` — default deny all but localhost | ✅ **fixed** `GlobalSettings.AllowedClients` (CIDR list); empty = allow all, checked first in `ForwardQueryAsync` | |
 | TLS 1.2 / 1.3 | ✅ Configurable min version | ✅ `Tls12 \| Tls13` enforced | |
 | Cipher suite selection | ✅ `ciphers`, `ciphersTLS13` per frontend | ❌ Delegated to OS/framework | |
 | OCSP stapling | ✅ `ocspResponses={"cert.ocsp"}` | ❌ Not present | |
@@ -237,13 +242,13 @@
 | DoH path restriction | ✅ `urls={"/dns-query"}` per frontend | ❌ Fixed path | |
 | DoH custom headers | ✅ `setHTTPResponseHeaders` | ❌ Not present | |
 | eBPF packet filtering | ✅ `BPFFilter`, `DynBPFFilter` | ❌ Out of scope (managed runtime) | |
-| DNS rebinding protection | ✅ Via response inspection rules | ❌ Planned (Phase 1) | |
+| DNS rebinding protection | ✅ Via response inspection rules | ✅ **fixed** `GlobalSettings.BlockRebinding`; upstream A/AAAA answers with RFC 1918/loopback/link-local addresses return NXDOMAIN | |
 | Transaction ID randomisation | ✅ | ✅ `Random.Shared.Next(1, 65536)` | |
 | Message size bounds | ✅ Configurable | ✅ `maxDnsMessageSizeBytes`, enforced before allocation | |
 | ArrayPool / zero-copy | N/A (C++ stack/heap) | ✅ `ArrayPool<byte>` on hot path | |
-| Trusted proxy ACL for PROXY Protocol | ✅ `setProxyProtocolACL` | ❌ Not present | |
+| Trusted proxy ACL for PROXY Protocol | ✅ `setProxyProtocolACL` | ✅ **fixed** `ListenerSettings.TrustedProxies` per listener | |
 
-**Gap summary:** The missing global ACL is the most operationally dangerous gap — without it, DnsLoadBalancer bound to `0.0.0.0` acts as an open resolver. This should be Priority 1.
+**Gap summary:** All critical security gaps have been resolved. Remaining gaps are operational hardening items: cipher suite selection (delegated to the OS/framework), OCSP stapling, mTLS, certificate hot reload, and SNI-based routing.
 
 ---
 
@@ -289,19 +294,21 @@
 
 | Feature | dnsdist | DnsLoadBalancer | Notes |
 |---|---|---|---|
-| DNS rebinding protection | ✅ Via response inspection rule | ❌ Planned (Phase 1) | |
-| ANY query handling | ✅ Block/rate-limit via `QTypeRule` | ❌ Planned (Phase 1) | |
+| DNS rebinding protection | ✅ Via response inspection rule | ✅ **fixed** — upstream A/AAAA records with private/loopback addresses return NXDOMAIN | |
+| ANY query handling | ✅ Block/rate-limit via `QTypeRule` | ✅ **fixed** `RefuseAnyQueries` (default true) — QTYPE=ANY returns REFUSED before rule evaluation | |
 | QNAME minimisation | ❌ Not a forwarder feature | ❌ Not present | Both are forwarders; minimisation is a resolver function |
 | EDNS padding (RFC 7830) | ✅ | ❌ Planned (Phase 6) | |
 | ECS stripping (RFC 7871 privacy) | ✅ | ❌ Planned (Phase 6) | |
 | TCP pipelining | ✅ | ✅ TCP length-prefix framing | |
 | TCP Fast Open | ✅ Optional | ❌ Not present | |
-| Response size enforcement | ✅ Truncate if UDP response exceeds threshold | ⚠️ TC action available but not automatic | |
+| UDP response size enforcement (RFC 5625 §4.3) | ✅ Automatic truncation | ✅ **fixed** — responses auto-capped to client's EDNS0 `UdpPayloadSize` (512 bytes fallback); TC=1 set, non-OPT additional records cleared | |
+| UDP→TCP retry on TC=1 (RFC 5625 §5) | ✅ Automatic | ✅ **fixed** — `UdpTcpUpstreamResolver` retries over TCP when upstream UDP response has `IsTruncated=true` | |
+| EDNS0 option transparency (RFC 5625 §7) | ✅ Full | ✅ **fixed** — `ForwardQueryBuilder` now copies `opt.Options` wholesale; no unknown options dropped | |
 | DNSSEC forwarding | ✅ DO bit + AD bit passed through | ✅ DO bit only | AD bit not explicitly handled |
-| Negative TTL capping | ✅ Via cache config | ❌ Not applicable | |
+| Negative TTL capping | ✅ Via cache config | ❌ Not present | |
 | EDNS0 version negotiation | ✅ | ✅ Via ARSoft | |
 | Extended DNS Errors (RFC 8914) | ✅ `SetExtendedDNSErrorAction` | ❌ Not present | |
-| DNS Cookies (RFC 7873) | ✅ Pass-through | ✅ Pass-through (OPT propagation) | Neither generates/validates cookies |
+| DNS Cookies (RFC 7873) | ✅ Pass-through | ✅ Pass-through (OPT options now fully forwarded) | Neither generates/validates cookies |
 
 ---
 
@@ -339,6 +346,9 @@
 | P2-2 | **`Hashed` hashes pool name, not query name** | ✅ **Fixed** — hashes `query.Questions[0].Name`; pool name used only when no query name is available. |
 | P2-3 | **No rise/fall thresholds in health checker** | Open — single failure still marks a backend down. Add `RiseThreshold` / `FallThreshold` to `HealthCheckService`. |
 | P2-4 | **README claims Polly bulkhead; code does not have it** | Open — remove the claim from README or implement the bulkhead. |
+| P2-5 | **RFC 5625 §7: EDNS0 options silently dropped** | ✅ **Fixed** — `ForwardQueryBuilder` copies `opt.Options` wholesale. |
+| P2-6 | **RFC 5625 §5: no UDP→TCP retry on TC=1** | ✅ **Fixed** — `UdpTcpUpstreamResolver` retries over TCP when upstream UDP response is truncated. |
+| P2-7 | **RFC 5625 §4.3: UDP response size not enforced** | ✅ **Fixed** — `DnsProcessor.TruncateIfNeeded` caps responses to client's EDNS0 `UdpPayloadSize`. |
 
 ### Priority 3 — Operational gaps (needed for production operations)
 
@@ -353,7 +363,7 @@
 
 | # | Gap | Impact | Effort |
 |---|---|---|---|
-| P4-1 | **No DNS response cache** | High: all queries hit upstream; upstream load and latency both increase | High: implement sharded `ConcurrentDictionary<string, CacheEntry>` with TTL decrement |
+| P4-1 | **No DNS response cache** | ✅ **Fixed** — `DnsResponseCache` backed by SIEVE eviction cache; positive responses, TTL-based lazy expiry. Remaining: negative caching, serve-stale, ECS/DNSSEC-aware keying, cache statistics. | |
 | P4-2 | **No QTYPE matching in rules** | Medium: cannot block ANY, AXFR, IXFR, or type-specific policies | Low: add `matchQueryType` to `RuleSettings` |
 | P4-3 | **No boolean rule combinators (OR / NOT)** | Medium: complex policies require duplicated rules | Medium: introduce a `conditions` list with `operator: and/or` in `RuleSettings` |
 | P4-4 | **DoT upstream not implemented** | High: most encrypted upstream deployments use DoT (Cloudflare 1.1.1.1:853, Google 8.8.8.8:853) | High: implement `DotUpstreamResolver` with `SslStream` + connection pool |
@@ -388,14 +398,14 @@
 | Rule actions | ~20 | 6 | 30 % |
 | Load balancing strategies | 8 | 5 (all correct) | 63 % |
 | Health check types | 3 | 1 | 33 % |
-| Caching | Full | Partial (positive, TTL-based, no negative caching) | 30 % |
+| Caching | Full | Partial (SIEVE positive cache; no negative, serve-stale, or ECS-aware keying) | 35 % |
 | Rate limiting | 6+ | 3 | 50 % |
-| PROXY Protocol | Full | Full (missing trusted-proxy ACL) | 90 % |
-| EDNS handling | Full | Partial | 50 % |
-| Security | Full | Partial (no ACL) | 60 % |
+| PROXY Protocol | Full | Near-full (missing v1 text format and custom TLV) | 95 % |
+| EDNS handling | Full | Partial (all options forwarded; no ECS injection/stripping or padding) | 65 % |
+| Security | Full | Partial (cipher suite selection, OCSP, mTLS, hot reload still missing) | 80 % |
 | Observability | Full | Logging only | 20 % |
 | Dynamic config | Full | None | 0 % |
-| Protocol compliance | Full | Partial | 55 % |
+| Protocol compliance (RFC 5625) | Full | Near-full (AD bit, negative TTL cap, EDE still missing) | 80 % |
 
 ---
 
