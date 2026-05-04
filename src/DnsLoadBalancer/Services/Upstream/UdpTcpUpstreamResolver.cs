@@ -67,19 +67,25 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
         {
             // Explicit three-way dispatch — no fall-through between branches.
             if (_useTcp)
-            {
-                return await ForwardTcpAsync(fwd, originalClient, ct)
-                    .ConfigureAwait(false);
-            }
+                return await ForwardTcpAsync(fwd, originalClient, ct).ConfigureAwait(false);
 
+            // UDP paths: RFC 5625 §5 — if upstream returns TC=1, retry over TCP
+            // so the proxy absorbs the retry rather than forcing it onto the client.
+            DnsMessage? udpResponse;
             if (_useProxyProtocol)
+                udpResponse = await ForwardUdpProxyAsync(fwd, originalClient, ct).ConfigureAwait(false);
+            else
+                udpResponse = await ForwardUdpNativeAsync(fwd, ct).ConfigureAwait(false);
+
+            if (udpResponse?.IsTruncated == true)
             {
-                return await ForwardUdpProxyAsync(fwd, originalClient, ct)
-                    .ConfigureAwait(false);
+                _logger.LogDebug(
+                    "Upstream {Ep} returned TC=1 over UDP — retrying over TCP (RFC 5625 §5)",
+                    _endpoint);
+                return await ForwardTcpAsync(fwd, originalClient, ct).ConfigureAwait(false);
             }
 
-            return await ForwardUdpNativeAsync(fwd, ct)
-                .ConfigureAwait(false);
+            return udpResponse;
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception ex)

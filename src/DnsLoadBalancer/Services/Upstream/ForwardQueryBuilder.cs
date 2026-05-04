@@ -23,12 +23,17 @@ internal static class ForwardQueryBuilder
         var opt = original.AdditionalRecords.OfType<OptRecord>().FirstOrDefault();
         if (opt is not null)
         {
-            fwd.AdditionalRecords.Add(new OptRecord
+            // Reconstruct the OPT record preserving ALL EDNS0 options (ECS, Cookies,
+            // NSID, CHAIN, etc.) — RFC 5625 §7 forbids silently dropping unknown options.
+            var forwardOpt = new OptRecord
             {
                 UdpPayloadSize = opt.UdpPayloadSize,
                 IsDnsSecOk     = opt.IsDnsSecOk,
                 Version        = opt.Version
-            });
+            };
+            foreach (var ednsOption in opt.Options)
+                forwardOpt.Options.Add(ednsOption);
+            fwd.AdditionalRecords.Add(forwardOpt);
         }
 
         return fwd;

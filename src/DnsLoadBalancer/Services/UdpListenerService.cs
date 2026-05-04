@@ -165,7 +165,8 @@ public sealed class UdpListenerService : BackgroundService
                             .SendToAsync(data.AsMemory(0, dlen),
                                 SocketFlags.None, forwarder, stopping)
                             .ConfigureAwait(false);
-                    })
+                    },
+                    isUdp: true)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }
