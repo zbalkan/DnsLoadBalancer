@@ -1,6 +1,6 @@
 # DnsLoadBalancer
 
-A high-performance DNS load balancer and privacy proxy written in C# on .NET 9. Accepts plain DNS over UDP and TCP from LAN clients, forwards all upstream traffic over encrypted protocols (DoH, DoT, DoQ), and preserves original client identity across proxy hops using the HAProxy PROXY Protocol v2.
+A high-performance DNS load balancer and privacy proxy written in C# on .NET 10. Accepts plain DNS over UDP and TCP from LAN clients, forwards all upstream traffic over encrypted protocols (DoH, DoT, DoQ), and preserves original client identity across proxy hops using the HAProxy PROXY Protocol v2.
 
 Designed for enterprise and MSSP environments where per-client policy enforcement, confidential upstream resolution, and multi-protocol listener flexibility are non-negotiable.
 
@@ -80,7 +80,7 @@ Each upstream gets three independent Polly policies composed as a wrap:
 
 - **Retry** — 2 attempts with exponential backoff (100 ms, 200 ms) on any exception.
 - **Circuit Breaker** — opens after 5 consecutive failures; half-open probe after 30 s; logs on break, reset, and half-open.
-- **Bulkhead** — caps 100 parallel in-flight queries per upstream with a 50-query queue; excess queries are rejected and logged.
+- **Bulkhead** — caps parallel in-flight queries per upstream via `maxConcurrentQueries`; excess queries are rejected and logged.
 
 ### Rate Limiting and DoS Mitigation
 
@@ -98,12 +98,15 @@ Rules are evaluated in order against each inbound query. The first match wins.
 | `matchDomain` | Exact or `*.` wildcard | `*.internal.corp` |
 | `matchRegex` | Compiled regex with 100 ms timeout | `^.*\.example\.com$` |
 | `matchClientSubnet` | CIDR | `192.168.1.0/24` |
+| `matchQueryType` | DNS QTYPE (case-insensitive) | `AAAA` |
 
 | Action | Behaviour |
 |---|---|
 | `Forward` | Route to named pool |
 | `Drop` | Silent discard; no response allocated |
 | `Refuse` | Return `REFUSED` |
+| `NxDomain` | Return `NXDOMAIN` |
+| `ServFail` | Return `SERVFAIL` |
 | `Truncate` | Set TC bit; forces client TCP retry |
 | `Spoof` | Return configured IPv4 or IPv6 address |
 | `Delay` | Artificial delay then forward (testing) |
@@ -135,6 +138,9 @@ Full inbound parse and outbound write of HAProxy PROXY Protocol v2 (binary forma
 ### Security
 
 - **TLS 1.2 / TLS 1.3** — enforced on all encrypted listeners; older protocol versions rejected.
+- **Global inbound ACL** — `global.allowedClients` defines CIDR ranges permitted to query; empty list allows all.
+- **ANY query refusal** — `global.refuseAnyQueries` blocks QTYPE=ANY before rules are evaluated.
+- **DNS rebinding protection** — `global.blockRebinding` returns NXDOMAIN on RFC 1918 / loopback / link-local answers.
 - **ArrayPool buffer management** — zero heap allocation per query for buffer lifecycle; pool slots returned in `finally` blocks.
 - **Message size bounds** — inbound TCP/TLS/DoQ connections with declared message length exceeding `maxDnsMessageSizeBytes` are dropped before any allocation (prevents 65 KB exhaustion attack on the 2-byte length prefix).
 - **DoH body bounds** — GET `?dns=` parameter length and POST `Content-Length` are validated before decoding; oversized requests receive HTTP 413.
@@ -176,6 +182,19 @@ global:
   # Legitimate DNS messages are almost never above 4096 bytes over TCP.
   maxDnsMessageSizeBytes: 4096
 
+  # Only allow these CIDRs to query; empty list allows all.
+  allowedClients: ["192.168.0.0/16", "127.0.0.1/32"]
+
+  # Refuse QTYPE=ANY queries to reduce amplification risk.
+  refuseAnyQueries: true
+
+  # Return NXDOMAIN if upstream answers include private/loopback/link-local IPs.
+  blockRebinding: true
+
+  # Enable the in-memory response cache.
+  enableCache: true
+  maxCacheSize: 10000
+
   # Dynamic per-IP rate limiting. Disabled by default.
   dynamicBlocking:
     enabled: true
@@ -199,6 +218,7 @@ listeners:
     port: 53
     maxConnections: 1000    # TCP/TLS only; caps concurrent connections
     proxyProtocol: "None"
+    trustedProxies: []       # Optional CIDR allowlist for inbound PROXY headers
 
   - name: "dot-listener"
     type: "TLS"
@@ -208,6 +228,7 @@ listeners:
     certificatePath: "/etc/certs/server.pfx"
     # certificatePassword: set via environment variable, not here
     proxyProtocol: "Optional"
+    trustedProxies: ["10.0.0.0/8"]
 
   - name: "doh-listener"
     type: "HTTPS"
@@ -238,9 +259,13 @@ pools:
         protocol: "DoH"             # UDP | TCP | DoH
         weight: 3
         useProxyProtocol: true      # DoH: sends X-Forwarded-For header with real client IP
+        maxConcurrentQueries: 200   # Bulkhead cap (0 = unlimited)
+        stripEdnsClientSubnet: true # Strip ECS for privacy
         healthCheck:
           type: "DNS"
           domain: "example.com"
+          riseThreshold: 2
+          fallThreshold: 3
 
       - name: "quad9-doh"
         address: "https://9.9.9.9/dns-query"
@@ -270,6 +295,7 @@ pools:
 rules:
   - name: "block-malware"
     matchDomain: "*.malware.example"   # wildcard: boundary-correct label matching
+    matchQueryType: "A"
     action: "Refuse"
 
   - name: "route-internal"
@@ -431,11 +457,19 @@ DnsLoadBalancer/
 
 ## Building
 
-Requires .NET 9 SDK.
+Requires .NET 10 SDK.
 
 ```bash
 dotnet build
 dotnet run --project DnsLoadBalancer
+```
+
+### Configuration validation
+
+Run a dry validation of `appsettings.yaml` without starting listeners:
+
+```bash
+dotnet run --project DnsLoadBalancer -- --test
 ```
 
 For production:
@@ -463,7 +497,7 @@ export DnsSettings__Listeners__0__CertificatePassword="your-password"
 
 **PROXY Protocol Required mode** should only be set on listeners that are exclusively reachable through a trusted forwarding tier. If a direct client can reach a `Required` listener, the connection will be rejected regardless of the client's intent.
 
-**Open resolver risk:** If any listener is bound to `0.0.0.0` without a global ACL (not yet implemented — see Roadmap), the proxy is reachable from any network interface. Restrict exposure with host-level firewall rules until the ACL feature ships.
+**Open resolver risk:** If any listener is bound to `0.0.0.0` while `global.allowedClients` is empty, the proxy is reachable from any network interface. Restrict exposure with `allowedClients` or host-level firewall rules.
 
 **DoH GET parameter validation:** The `?dns=` base64url parameter is size-bounded before decoding. The maximum length is derived from `maxDnsMessageSizeBytes` (default 4096), preventing allocation of large byte arrays before any DNS parsing occurs.
 
@@ -473,11 +507,11 @@ export DnsSettings__Listeners__0__CertificatePassword="your-password"
 
 The following features are planned in priority order. Each corresponds to a gap identified in the comparative analysis against [sdproxy](https://github.com/cbuijs/sdproxy).
 
-### Phase 1 — Security Hardening
-- **DNS rebinding protection** — Inspect upstream responses for RFC 1918 / loopback / bogon addresses; return `NXDOMAIN` if found. Prevents SSRF and browser-based internal network pivoting.
-- **Global CIDR ACL** — Per-server allow/deny list evaluated before rule processing. Emit a startup warning when bound to `0.0.0.0` without an ACL configured.
-- **ANY query drop** — Refuse `ANY` queries over UDP to eliminate reflection amplification attack surface.
-- **Penalty box** — Silent drop (zero allocation, zero response) for IPs exceeding the dynamic block threshold, sustained over multiple time windows.
+### Phase 1 — Security Hardening (complete)
+- **DNS rebinding protection** — `global.blockRebinding` returns `NXDOMAIN` on private/loopback answers.
+- **Global CIDR ACL** — `global.allowedClients` checked before rule evaluation.
+- **ANY query drop** — `global.refuseAnyQueries` refuses QTYPE=ANY.
+- **Penalty box** — Timed block list enforced by `DynamicBlocking`.
 
 ### Phase 2 — Response Cache
 - **RFC-compliant DNS cache** — Sharded, lock-free cache with correct TTL decrement on serve, negative caching per RFC 2308, and serve-stale per RFC 8767.
@@ -510,4 +544,4 @@ The following features are planned in priority order. Each corresponds to a gap 
 
 ## License
 
-Not yet specified.
+GNU General Public License v3.0 (GPL-3.0-only). See [LICENSE](LICENSE).

@@ -338,14 +338,14 @@
 | P1-3 | **No DNS rebinding protection** | `GlobalSettings.BlockRebinding` (default true); upstream responses containing RFC 1918 / loopback / link-local addresses return NXDOMAIN. |
 | P1-4 | **No ANY query drop** | `GlobalSettings.RefuseAnyQueries` (default true); QTYPE=ANY queries return REFUSED before rule evaluation. |
 
-### Priority 2 — Correctness
+### Priority 2 — Correctness ✅ All resolved
 
 | # | Gap | Status |
 |---|---|---|
 | P2-1 | **`LeastConnections` falls back to random** | ✅ **Fixed** — `ConcurrentDictionary<string,int>` in-flight counter; `MinBy` selects the least-loaded upstream. |
 | P2-2 | **`Hashed` hashes pool name, not query name** | ✅ **Fixed** — hashes `query.Questions[0].Name`; pool name used only when no query name is available. |
-| P2-3 | **No rise/fall thresholds in health checker** | Open — single failure still marks a backend down. Add `RiseThreshold` / `FallThreshold` to `HealthCheckService`. |
-| P2-4 | **README claims Polly bulkhead; code does not have it** | Open — remove the claim from README or implement the bulkhead. |
+| P2-3 | **No rise/fall thresholds in health checker** | ✅ **Fixed** — per-upstream `RiseThreshold`/`FallThreshold` in `HealthCheckSettings` and `HealthCheckService`. |
+| P2-4 | **README claims Polly bulkhead; code does not have it** | ✅ **Fixed** — per-upstream `MaxConcurrentQueries` bulkhead using `SemaphoreSlim`. |
 | P2-5 | **RFC 5625 §7: EDNS0 options silently dropped** | ✅ **Fixed** — `ForwardQueryBuilder` copies `opt.Options` wholesale. |
 | P2-6 | **RFC 5625 §5: no UDP→TCP retry on TC=1** | ✅ **Fixed** — `UdpTcpUpstreamResolver` retries over TCP when upstream UDP response is truncated. |
 | P2-7 | **RFC 5625 §4.3: UDP response size not enforced** | ✅ **Fixed** — `DnsProcessor.TruncateIfNeeded` caps responses to client's EDNS0 `UdpPayloadSize`. |
