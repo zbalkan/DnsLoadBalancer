@@ -70,7 +70,7 @@ pools:
       # useProxyProtocol: true → sends X-Forwarded-For header with real client IP
       # (DoH equivalent of PROXY Protocol; supported by enterprise DoH endpoints)
       - name: "cloudflare-doh"
-        address: "https://1.1.1.1/dns-query"
+        address: "https://1.1.1.2/dns-query"
         protocol: "DoH"
         weight: 3
         useProxyProtocol: true
