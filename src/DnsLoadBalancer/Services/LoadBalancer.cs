@@ -96,6 +96,7 @@ public sealed class LoadBalancer : ILoadBalancer
                         httpClientFactory,
                         upstream.Address,
                         forwardClientIp: upstream.UseProxyProtocol,
+                        stripEdnsClientSubnet: upstream.StripEdnsClientSubnet,
                         _logger),
 
                     _ => new UdpTcpUpstreamResolver(
@@ -103,12 +104,21 @@ public sealed class LoadBalancer : ILoadBalancer
                         upstream.Port,
                         upstream.Protocol,
                         upstream.UseProxyProtocol,
+                        upstream.StripEdnsClientSubnet,
                         _settings.Global.DefaultTimeoutMilliseconds,
                         _logger)
                 };
 
-                // Polly 8: innermost-first (retry wraps circuit breaker).
-                pipelines[upstream.Name] = new ResiliencePipelineBuilder<DnsMessage?>()
+                // Polly 8: strategies applied innermost-first.
+                // Order: concurrency limiter → circuit breaker → retry.
+                var pipeline = new ResiliencePipelineBuilder<DnsMessage?>();
+
+                // Bulkhead: cap in-flight queries per upstream when configured.
+                if (upstream.MaxConcurrentQueries > 0)
+                    pipeline.AddConcurrencyLimiter(
+                        upstream.MaxConcurrentQueries, queueLimit: 0);
+
+                pipeline
                     .AddCircuitBreaker(new CircuitBreakerStrategyOptions<DnsMessage?>
                     {
                         FailureRatio = 0.5,
@@ -141,8 +151,9 @@ public sealed class LoadBalancer : ILoadBalancer
                         Delay = TimeSpan.FromMilliseconds(100),
                         ShouldHandle = args => ValueTask.FromResult(
                             args.Outcome.Exception is not null)
-                    })
-                    .Build();
+                    });
+
+                pipelines[upstream.Name] = pipeline.Build();
             }
         }
 
@@ -195,7 +206,7 @@ public sealed class LoadBalancer : ILoadBalancer
         // ── Rule engine ───────────────────────────────────────────────────
         foreach (var rule in _settings.Rules)
         {
-            if (!IsMatch(rule, domain, clientIp))
+            if (!IsMatch(rule, domain, qtype, clientIp))
                 continue;
 
             if (!_dosMitigation.IsAllowed(clientIp, rule.Name))
@@ -214,8 +225,10 @@ public sealed class LoadBalancer : ILoadBalancer
 
             switch (rule.Action.ToLowerInvariant())
             {
-                case "drop":    return null;
-                case "refuse":  return CreateResponse(query, ReturnCode.Refused);
+                case "drop":     return null;
+                case "refuse":   return CreateResponse(query, ReturnCode.Refused);
+                case "nxdomain": return CreateResponse(query, ReturnCode.NxRCode);
+                case "servfail": return CreateResponse(query, ReturnCode.ServerFailure);
                 case "truncate":
                     var tc = CreateResponse(query, ReturnCode.NoError);
                     tc.IsTruncated = true;
@@ -330,9 +343,8 @@ public sealed class LoadBalancer : ILoadBalancer
             // upstream (cache-affinity). Falls back to pool-name hash when the
             // query name is unavailable (e.g. health-check calls).
             LoadBalancingStrategy.Hashed =>
-                healthy[Math.Abs(
-                    (queryName.Length > 0 ? queryName : pool.Name).GetHashCode()
-                ) % healthy.Count],
+                healthy[((queryName.Length > 0 ? queryName : pool.Name).GetHashCode() & 0x7FFFFFFF)
+                    % healthy.Count],
 
             _ => // RoundRobin
                 healthy[(int)(_poolIndices.AddOrUpdate(
@@ -357,7 +369,7 @@ public sealed class LoadBalancer : ILoadBalancer
 
     // ── Rule matching ─────────────────────────────────────────────────────
 
-    private bool IsMatch(RuleSettings rule, string domain, IPAddress clientIp)
+    private bool IsMatch(RuleSettings rule, string domain, RecordType qtype, IPAddress clientIp)
     {
         if (!string.IsNullOrEmpty(rule.MatchDomain))
         {
@@ -388,6 +400,13 @@ public sealed class LoadBalancer : ILoadBalancer
 
         if (!string.IsNullOrEmpty(rule.MatchClientSubnet)
             && !NetworkHelper.IsIpInCidr(clientIp, rule.MatchClientSubnet))
+        {
+            return false;
+        }
+
+        if (!string.IsNullOrEmpty(rule.MatchQueryType)
+            && (!Enum.TryParse<RecordType>(rule.MatchQueryType, ignoreCase: true, out var matchType)
+                || qtype != matchType))
         {
             return false;
         }

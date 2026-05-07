@@ -52,6 +52,7 @@ internal sealed class DnsResponseCache
         if (response.AnswerRecords.Count == 0) return;
 
         var minTtl = response.AnswerRecords
+            .Concat(response.AuthorityRecords)
             .Select(r => r.TimeToLive)
             .Where(t => t > 0)
             .DefaultIfEmpty(0)

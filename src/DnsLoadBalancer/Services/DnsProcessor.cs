@@ -68,10 +68,7 @@ public sealed class DnsProcessor
 
             if (response is not null)
             {
-                if (isUdp)
-                    TruncateIfNeeded(query, response);
-
-                var responseData = DnsMessageEncoding.EncodeToArray(response);
+                var responseData = GetResponseBytes(query, response, isUdp);
                 await sendResponseAsync(responseData, responseData.Length)
                     .ConfigureAwait(false);
 
@@ -96,13 +93,17 @@ public sealed class DnsProcessor
 
     // RFC 5625 §4.3 / RFC 1035 §3.2.1: cap UDP responses to the client's
     // advertised EDNS0 payload size (512 bytes if no OPT record present).
-    private void TruncateIfNeeded(DnsMessage query, DnsMessage response)
+    // On the normal (non-truncating) path encoding happens exactly once.
+    // The second EncodeToArray is only reached when truncation is actually needed.
+    private byte[] GetResponseBytes(DnsMessage query, DnsMessage response, bool isUdp)
     {
+        var encoded = DnsMessageEncoding.EncodeToArray(response);
+        if (!isUdp) return encoded;
+
         var limit = query.AdditionalRecords.OfType<OptRecord>()
             .FirstOrDefault()?.UdpPayloadSize ?? 512;
 
-        var encoded = DnsMessageEncoding.EncodeToArray(response);
-        if (encoded.Length <= limit) return;
+        if (encoded.Length <= limit) return encoded;
 
         _logger.LogDebug(
             "Response {Bytes}B exceeds UDP limit {Limit}B — truncating (TC=1)",
@@ -114,6 +115,7 @@ public sealed class DnsProcessor
         // Strip non-OPT additional records; preserve the OPT record so the client
         // sees consistent EDNS0 signalling in the truncated reply.
         response.AdditionalRecords.RemoveAll(r => r is not OptRecord);
+        return DnsMessageEncoding.EncodeToArray(response);
     }
 
 }

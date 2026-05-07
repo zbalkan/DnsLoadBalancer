@@ -88,7 +88,7 @@ internal sealed class SieveCache<TValue>
         {
             if (!_map.Remove(key, out var node)) return false;
             if (_hand == node)
-                _hand = node.Newer ?? _tail;
+                _hand = node.Newer ?? (_tail != node ? _tail : null);
             Unlink(node);
             _count--;
             return true;

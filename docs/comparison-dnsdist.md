@@ -96,8 +96,8 @@
 | Continue (fall-through) | ✅ `ContinueAction(wrappedAction)` | ❌ Not present — rules stop at first match | dnsdist can apply an action and continue evaluating further rules |
 | Lua custom | ✅ Full Lua function as action | ❌ Not present | |
 | No-op / Skip | ✅ `NoneAction` | ❌ Not present | |
-| Set QPS limit | ✅ `SetMaxReturnedTTLAction` | ❌ Not present | |
-| Cache flush | ✅ `ClearRecordTypeAction` | ❌ Not applicable (no cache) | |
+| Set QPS limit | ✅ `QPSAction` / `QPSPoolAction` | ❌ Not present | |
+| Cache flush | ✅ `expungeAllForQName()` / `PacketCache:expunge()` (CLI/API) | ❌ Not applicable (no cache) | |
 | SNI routing | ✅ Implicit via DoT/DoH frontend config | ❌ Not present | |
 
 **Gap summary:** DnsLoadBalancer covers forwarding, blocking, spoofing A/AAAA, truncation, and delay. dnsdist adds NXDOMAIN/SERVFAIL synthetic responses, CNAME spoofing, TTL manipulation, ECS injection/stripping, selective rule logging, tag propagation, and fall-through (`ContinueAction`). The most impactful missing actions for production DNS policy enforcement are NXDOMAIN, SERVFAIL, TTL rewriting, and ECS stripping.
