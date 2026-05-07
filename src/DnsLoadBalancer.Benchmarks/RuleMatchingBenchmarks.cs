@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.RegularExpressions;
+using ARSoft.Tools.Net.Dns;
 using BenchmarkDotNet.Attributes;
 
 namespace DnsLoadBalancer.Benchmarks;
@@ -95,6 +96,23 @@ public class RuleMatchingBenchmarks
     [Benchmark(Description = "CIDR /48 IPv6 — hit")]
     public bool Cidr_IPv6_Hit() => IsIpInSubnet(ClientIp6, "2001:db8::/48");
 
+    // ── QTYPE matching ────────────────────────────────────────────────────
+    // Mirrors LoadBalancer.IsMatch: Enum.TryParse then compare to the query type.
+    // This is the last predicate checked; the parse cost is paid on every call
+    // because the rule setting is a raw string.
+
+    [Benchmark(Description = "QTYPE Enum.TryParse + compare — hit (A matches A)")]
+    public bool QType_Hit() =>
+        Enum.TryParse<RecordType>("A", ignoreCase: true, out var t) && RecordType.A == t;
+
+    [Benchmark(Description = "QTYPE Enum.TryParse + compare — miss (A vs AAAA)")]
+    public bool QType_Miss() =>
+        Enum.TryParse<RecordType>("A", ignoreCase: true, out var t) && RecordType.Aaaa == t;
+
+    [Benchmark(Description = "QTYPE Enum.TryParse + compare — invalid type string")]
+    public bool QType_InvalidString() =>
+        Enum.TryParse<RecordType>("BOGUS", ignoreCase: true, out _);
+
     // ── Combined: all three predicates must match ─────────────────────────────
 
     [Benchmark(Description = "Combined: domain + regex + CIDR — all match")]
@@ -106,6 +124,21 @@ public class RuleMatchingBenchmarks
         if (!CompiledRegex.IsMatch(DomainHit))
             return false;
         if (!IsIpInSubnet(ClientIp4, "192.168.1.0/24"))
+            return false;
+        return true;
+    }
+
+    [Benchmark(Description = "Combined: domain + regex + CIDR + QTYPE — all match")]
+    public bool Combined_AllMatch_WithQType()
+    {
+        const string suffix = "example.com";
+        if (!(DomainHit == suffix || DomainHit.EndsWith("." + suffix, StringComparison.Ordinal)))
+            return false;
+        if (!CompiledRegex.IsMatch(DomainHit))
+            return false;
+        if (!IsIpInSubnet(ClientIp4, "192.168.1.0/24"))
+            return false;
+        if (!Enum.TryParse<RecordType>("A", ignoreCase: true, out var t) || RecordType.A != t)
             return false;
         return true;
     }

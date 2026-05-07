@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using BenchmarkDotNet.Attributes;
 using DnsLoadBalancer.Configuration;
 
@@ -32,11 +33,20 @@ public class LoadBalancingBenchmarks
     private long _rrIndex3;
     private long _rrIndex10;
 
+    // In-flight counters for LeastConnections — mirrors LoadBalancer._inFlightCounts.
+    private ConcurrentDictionary<string, int> _inFlight3  = null!;
+    private ConcurrentDictionary<string, int> _inFlight10 = null!;
+
     [GlobalSetup]
     public void Setup()
     {
-        _upstreams3 = MakeUpstreams(3);
+        _upstreams3  = MakeUpstreams(3);
         _upstreams10 = MakeUpstreams(10);
+
+        _inFlight3  = new ConcurrentDictionary<string, int>(
+            _upstreams3.Select(u => KeyValuePair.Create(u.Name, 0)));
+        _inFlight10 = new ConcurrentDictionary<string, int>(
+            _upstreams10.Select(u => KeyValuePair.Create(u.Name, 0)));
     }
 
     private static List<UpstreamSettings> MakeUpstreams(int count) =>
@@ -104,18 +114,41 @@ public class LoadBalancingBenchmarks
 
     // ── Hashed ────────────────────────────────────────────────────────────────
 
-    [Benchmark(Description = "Hashed — 3 upstreams (pool-name hash)")]
+    // Mirrors LoadBalancer.GetNextUpstream: hash the query name so the same
+    // domain always routes to the same upstream (cache-affinity).
+
+    [Benchmark(Description = "Hashed — 3 upstreams (query-name hash)")]
     public UpstreamSettings Hashed_3()
     {
         var healthy = _upstreams3.Where(u => u.IsHealthy).ToList();
-        return healthy[Math.Abs("pool-default".GetHashCode()) % healthy.Count];
+        const string queryName = "mail.example.com";
+        return healthy[(queryName.GetHashCode() & 0x7FFFFFFF) % healthy.Count];
     }
 
-    [Benchmark(Description = "Hashed — 10 upstreams (pool-name hash)")]
+    [Benchmark(Description = "Hashed — 10 upstreams (query-name hash)")]
     public UpstreamSettings Hashed_10()
     {
         var healthy = _upstreams10.Where(u => u.IsHealthy).ToList();
-        return healthy[Math.Abs("pool-default".GetHashCode()) % healthy.Count];
+        const string queryName = "mail.example.com";
+        return healthy[(queryName.GetHashCode() & 0x7FFFFFFF) % healthy.Count];
+    }
+
+    // ── LeastConnections ──────────────────────────────────────────────────────
+    // Mirrors LoadBalancer: select the upstream with the smallest in-flight
+    // counter from ConcurrentDictionary via MinBy.
+
+    [Benchmark(Description = "LeastConnections — 3 upstreams")]
+    public UpstreamSettings LeastConnections_3()
+    {
+        var healthy = _upstreams3.Where(u => u.IsHealthy).ToList();
+        return healthy.MinBy(u => _inFlight3.GetValueOrDefault(u.Name, 0))!;
+    }
+
+    [Benchmark(Description = "LeastConnections — 10 upstreams")]
+    public UpstreamSettings LeastConnections_10()
+    {
+        var healthy = _upstreams10.Where(u => u.IsHealthy).ToList();
+        return healthy.MinBy(u => _inFlight10.GetValueOrDefault(u.Name, 0))!;
     }
 
     // ── Healthy filter alone (overhead attribution) ───────────────────────────
