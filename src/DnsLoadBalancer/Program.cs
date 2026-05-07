@@ -30,11 +30,16 @@ public sealed class Program
                 retainedFileCountLimit: 30)
             .CreateLogger();
 
+        // --test: validate config and exit without starting listeners.
+        if (args.Contains("--test"))
+            return RunConfigTest();
+
         try
         {
             Log.Information("Starting DnsLoadBalancer…");
 
             var host = Host.CreateDefaultBuilder(args)
+                .UseSystemd()
                 .UseSerilog()
                 .ConfigureServices((_, services) => {
                     // ── Config ────────────────────────────────────────────
@@ -153,5 +158,84 @@ public sealed class Program
         {
             await Log.CloseAndFlushAsync().ConfigureAwait(false);
         }
+    }
+
+    private static int RunConfigTest()
+    {
+        try
+        {
+            if (!File.Exists("appsettings.yaml"))
+            {
+                Log.Fatal("--test: appsettings.yaml not found");
+                return 1;
+            }
+
+            var yaml = File.ReadAllText("appsettings.yaml");
+            var deserializer = new DeserializerBuilder()
+                .WithNamingConvention(CamelCaseNamingConvention.Instance)
+                .IgnoreUnmatchedProperties()
+                .Build();
+            var settings = deserializer.Deserialize<DnsSettings>(yaml);
+            var errors = ValidateSettings(settings);
+
+            if (errors.Count == 0)
+            {
+                Log.Information("--test: configuration OK");
+                return 0;
+            }
+
+            foreach (var e in errors)
+                Log.Error("--test: {Error}", e);
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            Log.Fatal(ex, "--test: failed to parse configuration");
+            return 1;
+        }
+    }
+
+    private static List<string> ValidateSettings(DnsSettings s)
+    {
+        var errors = new List<string>();
+
+        if (s.Listeners.Count == 0)
+            errors.Add("No listeners configured");
+
+        foreach (var l in s.Listeners)
+        {
+            if (string.IsNullOrWhiteSpace(l.Name))
+                errors.Add("A listener is missing a name");
+            if (l.Port is <= 0 or > 65535)
+                errors.Add($"Listener '{l.Name}': port {l.Port} is out of range (1–65535)");
+            if (l.Type.ToUpperInvariant() is "TLS" or "HTTPS"
+                && string.IsNullOrWhiteSpace(l.CertificatePath))
+                errors.Add($"Listener '{l.Name}': TLS/HTTPS listeners require CertificatePath");
+        }
+
+        foreach (var p in s.Pools)
+        {
+            if (string.IsNullOrWhiteSpace(p.Name))
+                errors.Add("A pool is missing a name");
+            if (p.Upstreams.Count == 0)
+                errors.Add($"Pool '{p.Name}': no upstreams configured");
+            foreach (var u in p.Upstreams)
+            {
+                if (string.IsNullOrWhiteSpace(u.Address))
+                    errors.Add($"Pool '{p.Name}', upstream '{u.Name}': Address is required");
+            }
+        }
+
+        foreach (var r in s.Rules)
+        {
+            if (r.Action.Equals("Forward", StringComparison.OrdinalIgnoreCase)
+                && string.IsNullOrWhiteSpace(r.TargetPool))
+                errors.Add($"Rule '{r.Name}': Forward action requires TargetPool");
+            if (!string.IsNullOrWhiteSpace(r.TargetPool)
+                && s.Pools.All(p => p.Name != r.TargetPool))
+                errors.Add($"Rule '{r.Name}': TargetPool '{r.TargetPool}' does not exist");
+        }
+
+        return errors;
     }
 }

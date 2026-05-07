@@ -117,13 +117,17 @@ public sealed class UdpListenerService : BackgroundService
             var dnsOffset = 0;
             var effectiveClient = forwarder;
 
-            if (_listener.ProxyProtocol != ProxyProtocolMode.None)
+            var ppMode = NetworkHelper.EffectiveProxyMode(
+                _listener.ProxyProtocol, forwarder.Address, _listener.TrustedProxies,
+                _logger, "UDP");
+
+            if (ppMode != ProxyProtocolMode.None)
             {
                 try
                 {
                     var (header, offset) = ProxyProtocolParser.ParseFromDatagram(
                         buffer.AsSpan(0, result.ReceivedBytes),
-                        _listener.ProxyProtocol,
+                        ppMode,
                         _logger);
 
                     if (header is not null)
@@ -161,7 +165,8 @@ public sealed class UdpListenerService : BackgroundService
                             .SendToAsync(data.AsMemory(0, dlen),
                                 SocketFlags.None, forwarder, stopping)
                             .ConfigureAwait(false);
-                    })
+                    },
+                    isUdp: true)
                 .ConfigureAwait(false);
         }
         catch (OperationCanceledException) { }

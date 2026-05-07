@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Reflection;
 using System.Net;
 using ARSoft.Tools.Net.Dns;
 
@@ -14,12 +13,12 @@ namespace DnsLoadBalancer.Services;
 ///   The listener peels the header and passes the DNS start offset; this method
 ///   slices the buffer accordingly without copying.
 ///
-/// EDNS0:
-///   ARSoft's DnsMessage.Parse reconstructs the full message including the OPT
-///   record in AdditionalRecords. The load balancer and upstream resolvers
-///   propagate the OPT record on forward queries and echo it on synthetic
-///   responses (REFUSED, NXDOMAIN) so EDNS-aware clients receive consistent
-///   UDP payload size signalling.
+/// EDNS0 / UDP SIZE CAP (RFC 5625 §4.3):
+///   When isUdp=true the response is capped to the client's advertised EDNS0
+///   UdpPayloadSize (or 512 bytes for non-EDNS0 clients per RFC 1035 §3.2.1).
+///   If the encoded response exceeds that limit, answer and authority records are
+///   cleared, TC=1 is set, and the minimal response is sent so the client knows
+///   to retry over TCP.
 ///
 /// CONFIGUREAWAIT(false): Applied to every await.
 /// </summary>
@@ -39,15 +38,14 @@ public sealed class DnsProcessor
         int offset,
         int length,
         IPEndPoint remoteEndPoint,
-        Func<byte[], int, Task> sendResponseAsync)
+        Func<byte[], int, Task> sendResponseAsync,
+        bool isUdp = false)
     {
         var sw = Stopwatch.StartNew();
         DnsMessage? query = null;
 
         try
         {
-            // ARSoft DnsMessage.Parse accepts a byte array.
-            // Slice to avoid a copy on the fast path when offset == 0.
             var wire = offset == 0
                 ? buffer[..length]
                 : buffer[offset..(offset + length)];
@@ -70,7 +68,7 @@ public sealed class DnsProcessor
 
             if (response is not null)
             {
-                var responseData = DnsMessageEncoding.EncodeToArray(response);
+                var responseData = GetResponseBytes(query, response, isUdp);
                 await sendResponseAsync(responseData, responseData.Length)
                     .ConfigureAwait(false);
 
@@ -93,26 +91,31 @@ public sealed class DnsProcessor
         }
     }
 
-    internal static class DnsMessageEncoding
+    // RFC 5625 §4.3 / RFC 1035 §3.2.1: cap UDP responses to the client's
+    // advertised EDNS0 payload size (512 bytes if no OPT record present).
+    // On the normal (non-truncating) path encoding happens exactly once.
+    // The second EncodeToArray is only reached when truncation is actually needed.
+    private byte[] GetResponseBytes(DnsMessage query, DnsMessage response, bool isUdp)
     {
-        private static readonly MethodInfo EncodeMethod = typeof(DnsMessage)
-            .GetMethods(BindingFlags.Instance | BindingFlags.NonPublic)
-            .Single(m => m.Name == "Encode"
-                && m.GetParameters().Length == 0
-                && m.ReturnType == typeof(DnsRawPackage));
+        var encoded = DnsMessageEncoding.EncodeToArray(response);
+        if (!isUdp) return encoded;
 
-        public static byte[] EncodeToArray(DnsMessage message)
-        {
-            var raw = (DnsRawPackage)EncodeMethod.Invoke(message, null)!;
-            var segment = raw.ToArraySegment(includeLengthHeader: false);
-            if (segment.Array is null || segment.Count == 0)
-            {
-                return Array.Empty<byte>();
-            }
+        var limit = query.AdditionalRecords.OfType<OptRecord>()
+            .FirstOrDefault()?.UdpPayloadSize ?? 512;
 
-            var data = new byte[segment.Count];
-            Buffer.BlockCopy(segment.Array, segment.Offset, data, 0, segment.Count);
-            return data;
-        }
+        if (encoded.Length <= limit) return encoded;
+
+        _logger.LogDebug(
+            "Response {Bytes}B exceeds UDP limit {Limit}B — truncating (TC=1)",
+            encoded.Length, limit);
+
+        response.IsTruncated = true;
+        response.AnswerRecords.Clear();
+        response.AuthorityRecords.Clear();
+        // Strip non-OPT additional records; preserve the OPT record so the client
+        // sees consistent EDNS0 signalling in the truncated reply.
+        response.AdditionalRecords.RemoveAll(r => r is not OptRecord);
+        return DnsMessageEncoding.EncodeToArray(response);
     }
+
 }

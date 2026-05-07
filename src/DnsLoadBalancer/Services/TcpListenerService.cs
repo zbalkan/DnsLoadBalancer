@@ -130,12 +130,17 @@ public sealed class TcpListenerService : BackgroundService, IAsyncDisposable
             {
                 var effectiveClient = (IPEndPoint)client.Client.RemoteEndPoint!;
 
-                if (_listener.ProxyProtocol != ProxyProtocolMode.None)
+                var remoteIp = ((IPEndPoint)client.Client.RemoteEndPoint!).Address;
+                var ppMode = NetworkHelper.EffectiveProxyMode(
+                    _listener.ProxyProtocol, remoteIp, _listener.TrustedProxies,
+                    _logger, "TCP");
+
+                if (ppMode != ProxyProtocolMode.None)
                 {
                     try
                     {
                         var header = await ProxyProtocolParser
-                            .ReadFromStreamAsync(stream, _listener.ProxyProtocol, _logger, stopping)
+                            .ReadFromStreamAsync(stream, ppMode, _logger, stopping)
                             .ConfigureAwait(false);
 
                         if (header is not null)

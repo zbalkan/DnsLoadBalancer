@@ -1,11 +1,15 @@
 ﻿
 Microsoft Visual Studio Solution File, Format Version 12.00
 # Visual Studio Version 18
-VisualStudioVersion = 18.5.11723.231 stable
+VisualStudioVersion = 18.5.11723.231
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer", "DnsLoadBalancer\DnsLoadBalancer.csproj", "{4E044D07-C73E-9B39-DA34-13445882C02A}"
 EndProject
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer.Tests", "DnsLoadBalancer.Tests\DnsLoadBalancer.Tests.csproj", "{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer.ProxyProtocol", "DnsLoadBalancer.ProxyProtocol\DnsLoadBalancer.ProxyProtocol.csproj", "{6E9CBA57-0B5A-4BCF-8C42-6D3F68D14E4C}"
+EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "DnsLoadBalancer.Benchmarks", "DnsLoadBalancer.Benchmarks\DnsLoadBalancer.Benchmarks.csproj", "{E30A4863-98FF-931F-12E2-65EC47D25E09}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -21,6 +25,14 @@ Global
 		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{6C772413-DA39-E8D4-B2F0-D99AC9B2D2E3}.Release|Any CPU.Build.0 = Release|Any CPU
+		{6E9CBA57-0B5A-4BCF-8C42-6D3F68D14E4C}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{6E9CBA57-0B5A-4BCF-8C42-6D3F68D14E4C}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{6E9CBA57-0B5A-4BCF-8C42-6D3F68D14E4C}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{6E9CBA57-0B5A-4BCF-8C42-6D3F68D14E4C}.Release|Any CPU.Build.0 = Release|Any CPU
+		{E30A4863-98FF-931F-12E2-65EC47D25E09}.Debug|Any CPU.ActiveCfg = Release|Any CPU
+		{E30A4863-98FF-931F-12E2-65EC47D25E09}.Debug|Any CPU.Build.0 = Release|Any CPU
+		{E30A4863-98FF-931F-12E2-65EC47D25E09}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{E30A4863-98FF-931F-12E2-65EC47D25E09}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE
