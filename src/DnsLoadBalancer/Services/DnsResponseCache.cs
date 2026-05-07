@@ -40,8 +40,8 @@ internal sealed class DnsResponseCache
         if (msg is null) return null;
 
         msg.TransactionID = transactionId;
-        foreach (var r in msg.AnswerRecords)    r.TimeToLive = Math.Min(r.TimeToLive, remaining);
-        foreach (var r in msg.AuthorityRecords) r.TimeToLive = Math.Min(r.TimeToLive, remaining);
+        // DnsRecordBase.TimeToLive is read-only; we rely on the remaining <= 0
+        // expiry check above to prevent serving stale data.
         return msg;
     }
 

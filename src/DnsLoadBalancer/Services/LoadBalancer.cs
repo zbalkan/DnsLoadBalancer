@@ -45,6 +45,8 @@ public sealed class LoadBalancer : ILoadBalancer
     // Read-only after construction — plain Dictionary is correct here.
     private readonly Dictionary<string, IUpstreamResolver> _resolvers;
     private readonly Dictionary<string, ResiliencePipeline<DnsMessage?>> _pipelines;
+    // Bulkhead semaphores: non-null only when MaxConcurrentQueries > 0.
+    private readonly Dictionary<string, SemaphoreSlim?> _bulkheads;
 
     private readonly ConcurrentDictionary<string, long> _poolIndices = new();
     private readonly ConcurrentDictionary<string, Regex> _regexCache = new();
@@ -69,7 +71,7 @@ public sealed class LoadBalancer : ILoadBalancer
             _settings.Global.EnableCache,
             _settings.Global.MaxCacheSize);
 
-        (_resolvers, _pipelines) = BuildUpstreams(httpClientFactory);
+        (_resolvers, _pipelines, _bulkheads) = BuildUpstreams(httpClientFactory);
 
         // Seed in-flight counters so LeastConnections never misses a key.
         foreach (var pool in _settings.Pools)
@@ -80,11 +82,13 @@ public sealed class LoadBalancer : ILoadBalancer
     // ── Upstream initialisation ───────────────────────────────────────────
 
     private (Dictionary<string, IUpstreamResolver> resolvers,
-             Dictionary<string, ResiliencePipeline<DnsMessage?>> pipelines)
+             Dictionary<string, ResiliencePipeline<DnsMessage?>> pipelines,
+             Dictionary<string, SemaphoreSlim?> bulkheads)
         BuildUpstreams(System.Net.Http.IHttpClientFactory httpClientFactory)
     {
-        var resolvers = new Dictionary<string, IUpstreamResolver>();
-        var pipelines = new Dictionary<string, ResiliencePipeline<DnsMessage?>>();
+        var resolvers  = new Dictionary<string, IUpstreamResolver>();
+        var pipelines  = new Dictionary<string, ResiliencePipeline<DnsMessage?>>();
+        var bulkheads  = new Dictionary<string, SemaphoreSlim?>();
 
         foreach (var pool in _settings.Pools)
         {
@@ -109,15 +113,12 @@ public sealed class LoadBalancer : ILoadBalancer
                         _logger)
                 };
 
-                // Polly 8: strategies applied innermost-first.
-                // Order: concurrency limiter → circuit breaker → retry.
+                // Bulkhead: SemaphoreSlim-based cap; non-null when configured.
+                bulkheads[upstream.Name] = upstream.MaxConcurrentQueries > 0
+                    ? new SemaphoreSlim(upstream.MaxConcurrentQueries, upstream.MaxConcurrentQueries)
+                    : null;
+
                 var pipeline = new ResiliencePipelineBuilder<DnsMessage?>();
-
-                // Bulkhead: cap in-flight queries per upstream when configured.
-                if (upstream.MaxConcurrentQueries > 0)
-                    pipeline.AddConcurrencyLimiter(
-                        upstream.MaxConcurrentQueries, queueLimit: 0);
-
                 pipeline
                     .AddCircuitBreaker(new CircuitBreakerStrategyOptions<DnsMessage?>
                     {
@@ -157,7 +158,7 @@ public sealed class LoadBalancer : ILoadBalancer
             }
         }
 
-        return (resolvers, pipelines);
+        return (resolvers, pipelines, bulkheads);
     }
 
     // ── Public entrypoint ─────────────────────────────────────────────────
@@ -227,7 +228,7 @@ public sealed class LoadBalancer : ILoadBalancer
             {
                 case "drop":     return null;
                 case "refuse":   return CreateResponse(query, ReturnCode.Refused);
-                case "nxdomain": return CreateResponse(query, ReturnCode.NxRCode);
+                case "nxdomain": return CreateResponse(query, ReturnCode.NxDomain);
                 case "servfail": return CreateResponse(query, ReturnCode.ServerFailure);
                 case "truncate":
                     var tc = CreateResponse(query, ReturnCode.NoError);
@@ -287,8 +288,16 @@ public sealed class LoadBalancer : ILoadBalancer
             return null;
         }
 
-        var pipeline = _pipelines[upstream.Name];
-        var resolver = _resolvers[upstream.Name];
+        var pipeline  = _pipelines[upstream.Name];
+        var resolver  = _resolvers[upstream.Name];
+        var bulkhead  = _bulkheads.GetValueOrDefault(upstream.Name);
+
+        // Bulkhead: reject immediately when all slots are taken.
+        if (bulkhead is not null && !bulkhead.Wait(0))
+        {
+            _logger.LogWarning("Bulkhead full for upstream {Up} — query rejected", upstream.Name);
+            return null;
+        }
 
         // Track in-flight count for LeastConnections.  Increment before the
         // pipeline; decrement unconditionally in finally.
@@ -307,7 +316,7 @@ public sealed class LoadBalancer : ILoadBalancer
                 _logger.LogWarning(
                     "Rebinding blocked: {Domain} resolved to a private/loopback address",
                     queryName);
-                return CreateResponse(query, ReturnCode.NxRCode);
+                return CreateResponse(query, ReturnCode.NxDomain);
             }
 
             return response;
@@ -316,6 +325,7 @@ public sealed class LoadBalancer : ILoadBalancer
         {
             _inFlightCounts.AddOrUpdate(upstream.Name, 0,
                 (_, old) => old > 0 ? old - 1 : 0);
+            bulkhead?.Release();
         }
     }
 

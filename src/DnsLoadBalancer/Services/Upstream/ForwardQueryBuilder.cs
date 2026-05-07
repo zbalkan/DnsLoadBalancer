@@ -9,9 +9,6 @@ namespace DnsLoadBalancer.Services.Upstream;
 /// </summary>
 internal static class ForwardQueryBuilder
 {
-    // EDNS Client Subnet option code (RFC 7871).
-    private const int EdnsClientSubnetCode = 8;
-
     internal static DnsMessage Build(DnsMessage original, bool stripEdnsClientSubnet = false)
     {
         var fwd = new DnsMessage
@@ -36,7 +33,7 @@ internal static class ForwardQueryBuilder
             };
             foreach (var ednsOption in opt.Options)
             {
-                if (stripEdnsClientSubnet && (int)ednsOption.Code == EdnsClientSubnetCode)
+                if (stripEdnsClientSubnet && ednsOption.Type == EDnsOptionType.ClientSubnet)
                     continue;
                 forwardOpt.Options.Add(ednsOption);
             }
