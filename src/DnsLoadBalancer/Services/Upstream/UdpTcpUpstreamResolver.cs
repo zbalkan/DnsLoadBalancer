@@ -10,7 +10,7 @@ namespace DnsLoadBalancer.Services.Upstream;
 /// UDP and TCP upstream resolver.
 ///
 /// PROTOCOL DISPATCH:
-///   UDP (no PROXY Protocol) → ARSoft DnsClient.ResolveAsync — pooled, concurrent-safe.
+///   UDP (no PROXY Protocol) → raw UDP socket per query.
 ///   TCP (any)               → raw TcpClient per query, with optional PROXY v2 header.
 ///   UDP + PROXY Protocol    → raw socket per query; PROXY header prepended to datagram.
 ///
@@ -38,10 +38,6 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
     private readonly int _timeoutMs;
     private readonly ILogger _logger;
 
-    // ARSoft DnsClient is thread-safe and manages its own UDP socket pool.
-    // Only used for the plain-UDP, no-PROXY-Protocol path.
-    private readonly DnsClient? _udpClient;
-
     public UdpTcpUpstreamResolver(
         string address, int port, string protocol,
         bool useProxyProtocol, bool stripEdnsClientSubnet,
@@ -54,11 +50,6 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
         _timeoutMs = timeoutMs;
         _logger = logger;
 
-        // ARSoft DnsClient for the plain-UDP path only.
-        if (!_useTcp && !_useProxyProtocol)
-        {
-            _udpClient = new DnsClient(_endpoint.Address, timeoutMs);
-        }
     }
 
     public async Task<DnsMessage?> ResolveAsync(
@@ -146,7 +137,11 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
         DnsMessage fwd, IPEndPoint originalClient, CancellationToken ct)
     {
         using var socket = new Socket(
-            _endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+            _endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+        {
+            ReceiveTimeout = _timeoutMs,
+            SendTimeout = _timeoutMs
+        };
 
         var datagram = ProxyProtocolWriter.PrependToDatagram(
             DnsMessageEncoding.EncodeToArray(fwd), originalClient, _endpoint);
@@ -159,7 +154,7 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
                 datagram.AsMemory(), SocketFlags.None, _endpoint, ct)
             .ConfigureAwait(false);
 
-        var recvBuf = new byte[4096];
+        var recvBuf = new byte[GetUdpReceiveBufferSize(fwd)];
         var result = await socket.ReceiveFromAsync(
                 recvBuf.AsMemory(), SocketFlags.None,
                 new IPEndPoint(IPAddress.Any, 0), ct)
@@ -173,16 +168,34 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
         return ValidateAndParse(recvBuf[..result.ReceivedBytes], fwd.TransactionID, "UDP+PP");
     }
 
-    // ── Plain UDP via ARSoft DnsClient ────────────────────────────────────
+    // ── Plain UDP via raw socket ──────────────────────────────────────────
 
     private async Task<DnsMessage?> ForwardUdpNativeAsync(
         DnsMessage fwd, CancellationToken ct)
     {
-        var q = fwd.Questions[0];
-        // ARSoft DnsClient.ResolveAsync is CancellationToken-aware in v4.
-        return await _udpClient!
-            .ResolveAsync(q.Name, q.RecordType, q.RecordClass, token: ct)
+        using var socket = new Socket(
+            _endpoint.AddressFamily, SocketType.Dgram, ProtocolType.Udp)
+        {
+            ReceiveTimeout = _timeoutMs,
+            SendTimeout = _timeoutMs
+        };
+
+        var wire = DnsMessageEncoding.EncodeToArray(fwd);
+        await socket.SendToAsync(wire.AsMemory(), SocketFlags.None, _endpoint, ct)
             .ConfigureAwait(false);
+
+        var recvBuf = new byte[GetUdpReceiveBufferSize(fwd)];
+        var result = await socket.ReceiveFromAsync(
+                recvBuf.AsMemory(), SocketFlags.None,
+                new IPEndPoint(IPAddress.Any, 0), ct)
+            .ConfigureAwait(false);
+
+        if (result.ReceivedBytes <= 0)
+        {
+            return null;
+        }
+
+        return ValidateAndParse(recvBuf[..result.ReceivedBytes], fwd.TransactionID, "UDP");
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────
@@ -223,5 +236,13 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
 
             offset += n;
         }
+    }
+
+    private static int GetUdpReceiveBufferSize(DnsMessage fwd)
+    {
+        var advertised = fwd.AdditionalRecords.OfType<OptRecord>()
+            .FirstOrDefault()?.UdpPayloadSize ?? 512;
+        var size = Math.Max((ushort)512, advertised);
+        return Math.Min(size, (ushort)65535);
     }
 }
