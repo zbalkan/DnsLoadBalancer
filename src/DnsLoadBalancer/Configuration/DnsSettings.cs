@@ -129,6 +129,20 @@ public class UpstreamSettings
     /// this flag has no effect on HTTPS upstream protocol.
     /// </summary>
     public bool UseProxyProtocol { get; set; } = false;
+
+    /// <summary>
+    /// Maximum simultaneous in-flight queries to this upstream (bulkhead isolation).
+    /// 0 = unlimited. When the limit is reached, the query is rejected immediately
+    /// (no queuing) so callers can try the next upstream.
+    /// </summary>
+    public int MaxConcurrentQueries { get; set; } = 0;
+
+    /// <summary>
+    /// Remove the EDNS Client Subnet option (type 8, RFC 7871) from queries before
+    /// forwarding to this upstream. Prevents the upstream resolver from seeing the
+    /// client's IP prefix, improving privacy at the cost of geo-accuracy.
+    /// </summary>
+    public bool StripEdnsClientSubnet { get; set; } = false;
 }
 
 public class HealthCheckSettings
@@ -136,6 +150,18 @@ public class HealthCheckSettings
     public string Type { get; set; } = "DNS";
     public string Domain { get; set; } = "example.com";
     public int IntervalSeconds { get; set; } = 10;
+
+    /// <summary>
+    /// Consecutive successful probes required before a down upstream is re-enabled.
+    /// Prevents flapping on transient recoveries. Default: 2.
+    /// </summary>
+    public int RiseThreshold { get; set; } = 2;
+
+    /// <summary>
+    /// Consecutive failed probes required before a healthy upstream is disabled.
+    /// Prevents flapping on transient errors. Default: 3.
+    /// </summary>
+    public int FallThreshold { get; set; } = 3;
 }
 
 public class RuleSettings
@@ -144,6 +170,13 @@ public class RuleSettings
     public string? MatchDomain { get; set; }
     public string? MatchRegex { get; set; }
     public string? MatchClientSubnet { get; set; }
+
+    /// <summary>
+    /// DNS query type to match (e.g. "A", "AAAA", "MX", "TXT", "PTR"). Case-insensitive.
+    /// Null or empty matches all query types.
+    /// </summary>
+    public string? MatchQueryType { get; set; }
+
     public string Action { get; set; } = "Forward";
     public string? TargetPool { get; set; }
     public string? SpoofIp { get; set; }

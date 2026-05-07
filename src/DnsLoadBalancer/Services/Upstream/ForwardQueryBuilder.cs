@@ -9,7 +9,10 @@ namespace DnsLoadBalancer.Services.Upstream;
 /// </summary>
 internal static class ForwardQueryBuilder
 {
-    internal static DnsMessage Build(DnsMessage original)
+    // EDNS Client Subnet option code (RFC 7871).
+    private const int EdnsClientSubnetCode = 8;
+
+    internal static DnsMessage Build(DnsMessage original, bool stripEdnsClientSubnet = false)
     {
         var fwd = new DnsMessage
         {
@@ -23,8 +26,8 @@ internal static class ForwardQueryBuilder
         var opt = original.AdditionalRecords.OfType<OptRecord>().FirstOrDefault();
         if (opt is not null)
         {
-            // Reconstruct the OPT record preserving ALL EDNS0 options (ECS, Cookies,
-            // NSID, CHAIN, etc.) — RFC 5625 §7 forbids silently dropping unknown options.
+            // Reconstruct the OPT record preserving ALL EDNS0 options (RFC 5625 §7).
+            // When stripEdnsClientSubnet is true, option 8 (ECS) is dropped for privacy.
             var forwardOpt = new OptRecord
             {
                 UdpPayloadSize = opt.UdpPayloadSize,
@@ -32,7 +35,11 @@ internal static class ForwardQueryBuilder
                 Version        = opt.Version
             };
             foreach (var ednsOption in opt.Options)
+            {
+                if (stripEdnsClientSubnet && (int)ednsOption.Code == EdnsClientSubnetCode)
+                    continue;
                 forwardOpt.Options.Add(ednsOption);
+            }
             fwd.AdditionalRecords.Add(forwardOpt);
         }
 

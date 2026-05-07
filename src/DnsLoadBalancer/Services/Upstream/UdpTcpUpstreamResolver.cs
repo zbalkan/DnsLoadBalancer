@@ -34,6 +34,7 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
     private readonly IPEndPoint _endpoint;
     private readonly bool _useTcp;
     private readonly bool _useProxyProtocol;
+    private readonly bool _stripEdnsClientSubnet;
     private readonly int _timeoutMs;
     private readonly ILogger _logger;
 
@@ -43,11 +44,13 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
 
     public UdpTcpUpstreamResolver(
         string address, int port, string protocol,
-        bool useProxyProtocol, int timeoutMs, ILogger logger)
+        bool useProxyProtocol, bool stripEdnsClientSubnet,
+        int timeoutMs, ILogger logger)
     {
         _endpoint = new IPEndPoint(IPAddress.Parse(address), port);
         _useTcp = protocol.Equals("TCP", StringComparison.OrdinalIgnoreCase);
         _useProxyProtocol = useProxyProtocol;
+        _stripEdnsClientSubnet = stripEdnsClientSubnet;
         _timeoutMs = timeoutMs;
         _logger = logger;
 
@@ -61,7 +64,7 @@ public sealed class UdpTcpUpstreamResolver : IUpstreamResolver
     public async Task<DnsMessage?> ResolveAsync(
         DnsMessage query, IPEndPoint originalClient, CancellationToken ct)
     {
-        var fwd = ForwardQueryBuilder.Build(query);
+        var fwd = ForwardQueryBuilder.Build(query, _stripEdnsClientSubnet);
 
         try
         {

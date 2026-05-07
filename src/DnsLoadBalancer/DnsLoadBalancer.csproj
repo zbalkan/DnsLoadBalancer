@@ -42,6 +42,13 @@
 
     <!-- Config -->
     <PackageReference Include="YamlDotNet" Version="17.1.0" />
+
+    <!-- systemd sd_notify integration (READY=1 on startup, WATCHDOG=1 heartbeat) -->
+    <PackageReference Include="Microsoft.Extensions.Hosting.Systemd" Version="10.0.0" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DnsLoadBalancer.ProxyProtocol\DnsLoadBalancer.ProxyProtocol.csproj" />
   </ItemGroup>
 
 </Project>

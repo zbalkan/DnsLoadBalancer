@@ -31,24 +31,27 @@ public sealed class DohUpstreamResolver : IUpstreamResolver
     private readonly IHttpClientFactory _factory;
     private readonly string _url;
     private readonly bool _forwardClientIp;
+    private readonly bool _stripEdnsClientSubnet;
     private readonly ILogger _logger;
 
     public DohUpstreamResolver(
         IHttpClientFactory factory,
         string url,
         bool forwardClientIp,
+        bool stripEdnsClientSubnet,
         ILogger logger)
     {
         _factory = factory;
         _url = url;
         _forwardClientIp = forwardClientIp;
+        _stripEdnsClientSubnet = stripEdnsClientSubnet;
         _logger = logger;
     }
 
     public async Task<DnsMessage?> ResolveAsync(
         DnsMessage query, IPEndPoint originalClient, CancellationToken ct)
     {
-        var fwd = ForwardQueryBuilder.Build(query);
+        var fwd = ForwardQueryBuilder.Build(query, _stripEdnsClientSubnet);
         var wire = DnsMessageEncoding.EncodeToArray(fwd);
 
         var client = _factory.CreateClient("doh");

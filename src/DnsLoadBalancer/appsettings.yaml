@@ -74,18 +74,26 @@ pools:
         protocol: "DoH"
         weight: 3
         useProxyProtocol: true
+        # maxConcurrentQueries: 50  # bulkhead: reject immediately when limit reached (0 = unlimited)
+        # stripEdnsClientSubnet: true  # strip ECS option (code 8) before forwarding — improves privacy
         healthCheck:
           type: "DNS"
           domain: "example.com"
+          riseThreshold: 2   # consecutive successes before re-enabling a down upstream
+          fallThreshold: 3   # consecutive failures before disabling a healthy upstream
 
       - name: "quad9-doh"
         address: "https://9.9.9.9/dns-query"
         protocol: "DoH"
         weight: 2
         useProxyProtocol: true
+        # maxConcurrentQueries: 50
+        # stripEdnsClientSubnet: false
         healthCheck:
           type: "DNS"
           domain: "example.com"
+          riseThreshold: 2
+          fallThreshold: 3
 
   # Example: dnsdist backend pool with full PROXY Protocol v2 (TCP+UDP)
   # dnsdist config: addLocal("0.0.0.0:53", {useProxyProtocol=true})
@@ -108,8 +116,18 @@ pools:
 #     matchDomain: "*.malware.example"
 #     action: "Refuse"
 
+#   - name: "nxdomain-tracking"
+#     matchQueryType: "A"        # match only A queries (case-insensitive: A, AAAA, MX, TXT, …)
+#     matchDomain: "*.tracker.example"
+#     action: "NxDomain"        # synthetic NXDOMAIN without hitting an upstream
+
+#   - name: "servfail-down"
+#     matchDomain: "*.degraded.example"
+#     action: "ServFail"        # synthetic SERVFAIL
+
 #   - name: "route-internal"
 #     matchClientSubnet: "192.168.1.0/24"
 #     matchDomain: "*.internal.corp"
+#     matchQueryType: "A"
 #     action: "Forward"
 #     targetPool: "doh-pool"
