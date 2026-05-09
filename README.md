@@ -71,16 +71,17 @@ Configured per pool via `strategy:` in `appsettings.yaml`.
 | `RoundRobin` | Rotating index; overflow-safe (`long` counter) |
 | `WeightedRoundRobin` | Probabilistic weight selection; zero-weight safe |
 | `Random` | Uniform random selection across healthy upstreams |
-| `LeastConnections` | Selects upstream with highest Polly bulkhead availability |
-| `Hashed` | Stable pool-name hash; consistent upstream mapping |
+| `LeastConnections` | Selects upstream with fewest in-flight queries (atomic `ConcurrentDictionary` counter) |
+| `Hashed` | Stable query-name hash; same domain always routes to the same upstream (cache-affinity) |
 
 ### Resilience (Polly)
 
-Each upstream gets three independent Polly policies composed as a wrap:
+Each upstream gets two independent Polly policies composed as a pipeline:
 
 - **Retry** — 2 attempts with exponential backoff (100 ms, 200 ms) on any exception.
-- **Circuit Breaker** — opens after 5 consecutive failures; half-open probe after 30 s; logs on break, reset, and half-open.
-- **Bulkhead** — caps 100 parallel in-flight queries per upstream with a 50-query queue; excess queries are rejected and logged.
+- **Circuit Breaker** — opens when ≥ 50 % of the last 5+ queries fail within a 30 s window; half-open probe after 30 s; logs on break, reset, and half-open.
+
+Per-upstream concurrency is capped independently via a `SemaphoreSlim` bulkhead controlled by `maxConcurrentQueries` on the upstream config (0 = unlimited). Queries that arrive when the bulkhead is full are rejected immediately with no queuing.
 
 ### Rate Limiting and DoS Mitigation
 
@@ -98,6 +99,7 @@ Rules are evaluated in order against each inbound query. The first match wins.
 | `matchDomain` | Exact or `*.` wildcard | `*.internal.corp` |
 | `matchRegex` | Compiled regex with 100 ms timeout | `^.*\.example\.com$` |
 | `matchClientSubnet` | CIDR | `192.168.1.0/24` |
+| `matchQueryType` | DNS record type name (case-insensitive) | `A`, `AAAA`, `MX`, `TXT`, `ANY` |
 
 | Action | Behaviour |
 |---|---|
@@ -431,7 +433,7 @@ DnsLoadBalancer/
 
 ## Building
 
-Requires .NET 9 SDK.
+Requires .NET 10 SDK.
 
 ```bash
 dotnet build
@@ -463,7 +465,7 @@ export DnsSettings__Listeners__0__CertificatePassword="your-password"
 
 **PROXY Protocol Required mode** should only be set on listeners that are exclusively reachable through a trusted forwarding tier. If a direct client can reach a `Required` listener, the connection will be rejected regardless of the client's intent.
 
-**Open resolver risk:** If any listener is bound to `0.0.0.0` without a global ACL (not yet implemented — see Roadmap), the proxy is reachable from any network interface. Restrict exposure with host-level firewall rules until the ACL feature ships.
+**Open resolver risk:** If any listener is bound to `0.0.0.0` without a global ACL, the proxy is reachable from any network interface. Configure `global.allowedClients` with your LAN prefixes (e.g. `["192.168.0.0/16", "10.0.0.0/8"]`); an empty list allows all sources.
 
 **DoH GET parameter validation:** The `?dns=` base64url parameter is size-bounded before decoding. The maximum length is derived from `maxDnsMessageSizeBytes` (default 4096), preventing allocation of large byte arrays before any DNS parsing occurs.
 
@@ -473,15 +475,17 @@ export DnsSettings__Listeners__0__CertificatePassword="your-password"
 
 The following features are planned in priority order. Each corresponds to a gap identified in the comparative analysis against [sdproxy](https://github.com/cbuijs/sdproxy).
 
-### Phase 1 — Security Hardening
-- **DNS rebinding protection** — Inspect upstream responses for RFC 1918 / loopback / bogon addresses; return `NXDOMAIN` if found. Prevents SSRF and browser-based internal network pivoting.
-- **Global CIDR ACL** — Per-server allow/deny list evaluated before rule processing. Emit a startup warning when bound to `0.0.0.0` without an ACL configured.
-- **ANY query drop** — Refuse `ANY` queries over UDP to eliminate reflection amplification attack surface.
-- **Penalty box** — Silent drop (zero allocation, zero response) for IPs exceeding the dynamic block threshold, sustained over multiple time windows.
+### Phase 1 — Security Hardening ✅ Complete
+- ✅ **DNS rebinding protection** — `global.blockRebinding` (default `true`): upstream A/AAAA answers containing RFC 1918 / loopback / link-local addresses return `NXDOMAIN`.
+- ✅ **Global CIDR ACL** — `global.allowedClients` CIDR list; empty = allow all. Checked before any rule processing.
+- ✅ **ANY query drop** — `global.refuseAnyQueries` (default `true`): `QTYPE=ANY` returns `REFUSED` before rule evaluation.
+- ✅ **Penalty box** — Timed per-IP block list swept every minute; configurable duration via `global.dynamicBlocking`.
 
-### Phase 2 — Response Cache
-- **RFC-compliant DNS cache** — Sharded, lock-free cache with correct TTL decrement on serve, negative caching per RFC 2308, and serve-stale per RFC 8767.
-- **Request coalescing** — SingleFlight pattern: identical concurrent cache-miss queries generate one upstream exchange; all waiters receive the same response.
+### Phase 2 — Response Cache ⚠️ Partial
+- ✅ **SIEVE eviction cache** — Positive responses cached by `domain|qtype` key, TTL-based lazy expiry, wire-byte storage with re-parse on hit.
+- ❌ **Negative caching (RFC 2308)** — `NXDOMAIN` and `NODATA` responses still hit upstream on every query.
+- ❌ **Serve-stale (RFC 8767)** — Expired entries are evicted rather than served during upstream failures.
+- ❌ **Request coalescing** — SingleFlight pattern: identical concurrent cache-miss queries generate one upstream exchange; all waiters receive the same response.
 
 ### Phase 3 — Connection Efficiency
 - **HTTP/2 verified upstream multiplexing** — Validate that the named `HttpClient` with `SocketsHttpHandler` correctly shares one TLS connection per DoH upstream under load.
