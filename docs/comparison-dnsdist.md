@@ -3,14 +3,18 @@
 **dnsdist version baseline:** 1.9 (current stable as of 2025)
 **DnsLoadBalancer version baseline:** current `master` branch
 
-> **Implementation note (2025-05):** All Priority 1 security issues and both
+> **Implementation note (2025-05):** All Priority 1 security issues and all
 > Priority 2 correctness bugs have been resolved. Three RFC 5625 (*DNS Proxy
 > Implementation Guidelines*) compliance gaps have been addressed: EDNS0 option
 > transparency (§7 MUST), automatic UDP→TCP retry on TC=1 (§5 SHOULD), and
 > automatic UDP response size capping against the client's EDNS0 payload limit
 > (§4.3 SHOULD). The response cache has been upgraded from a bounded
-> `ConcurrentDictionary` to a SIEVE eviction cache. Items marked ✅ **fixed**
-> below were addressed in the same branch as this document.
+> `ConcurrentDictionary` to a SIEVE eviction cache. Additional features now
+> implemented: health-check rise/fall thresholds (P2-3), QTYPE rule matching
+> (P4-2), ECS stripping on a per-upstream basis (P4-6), NXDOMAIN/SERVFAIL
+> synthetic rule actions (P4-8), `--test` config validation CLI (P3-2), and
+> systemd WATCHDOG=1 heartbeat service (P3-4). Items marked ✅ **fixed** below
+> were addressed in the same branch as this document.
 
 ---
 
@@ -52,7 +56,7 @@
 | Exact qname | ✅ `QNameRule` | ✅ `matchDomain` (no `*.` prefix) | |
 | qname suffix / wildcard | ✅ `SuffixMatchNodeRule` (trie) | ✅ `matchDomain: "*.example.com"` | dnsdist uses a compiled trie; DnsLB does string suffix comparison — O(n) per rule |
 | qname set (bulk) | ✅ `QNameSetRule` / `SuffixMatchNodeRule` with list | ❌ No bulk import | dnsdist can load millions of names from a file into a compiled trie |
-| Query type (QTYPE) | ✅ `QTypeRule(DNSQType.A)` | ❌ Not present | Cannot match on record type (e.g., block ANY, only forward MX) |
+| Query type (QTYPE) | ✅ `QTypeRule(DNSQType.A)` | ✅ **fixed** `matchQueryType` in `RuleSettings`; `Enum.TryParse<RecordType>` in `IsMatch` | |
 | Query class (QCLASS) | ✅ `QClassRule` | ❌ Not present | |
 | Regex on qname | ✅ `RegexRule` (C++ RE2 / PCRE) | ✅ `matchRegex` (compiled NonBacktracking .NET) | Both compiled; dnsdist RE2 has no timeout needed; DnsLB adds 100 ms safety timeout |
 | Source IP / CIDR | ✅ `NetmaskGroupRule` | ✅ `matchClientSubnet` | dnsdist accepts pre-loaded `NetmaskGroup` with thousands of CIDRs; DnsLB parses CIDR string per call |
@@ -77,8 +81,8 @@
 |---|---|---|---|
 | Drop (no response) | ✅ `DropAction` | ✅ `Drop` | |
 | Refuse | ✅ `RCodeAction(DNSRCode.REFUSED)` | ✅ `Refuse` | |
-| NXDOMAIN | ✅ `NXDomainAction` | ❌ No direct action | DnsLB can spoof but not emit authoritative NXDOMAIN |
-| SERVFAIL | ✅ `ServFailAction` | ❌ Not present | |
+| NXDOMAIN | ✅ `NXDomainAction` | ✅ **fixed** `action: nxdomain` in rule config | |
+| SERVFAIL | ✅ `ServFailAction` | ✅ **fixed** `action: servfail` in rule config | |
 | Truncate (TC bit) | ✅ `TCAction` | ✅ `Truncate` | |
 | Spoof A / AAAA | ✅ `SpoofAction` | ✅ `Spoof` (A + AAAA only) | dnsdist: also CNAME, raw bytes, multiple IPs, TTL override |
 | Spoof CNAME | ✅ `SpoofCNAMEAction` | ❌ Not present | |
@@ -207,7 +211,7 @@
 | Buffer size (UdpPayloadSize) | ✅ Settable per frontend / globally | ✅ **fixed** Client's advertised size enforced on UDP responses; TC=1 set if exceeded | Previously not enforced (RFC 5625 §4.3 SHOULD) |
 | DO bit preservation | ✅ | ✅ Passed through | |
 | ECS add (inject source IP) | ✅ `useClientSubnet=true` on backend | ❌ Not present | Useful for geo-aware upstream resolution |
-| ECS strip (privacy) | ✅ `disableECS=true` on backend | ❌ Planned (Phase 6) | |
+| ECS strip (privacy) | ✅ `disableECS=true` on backend | ✅ **fixed** `stripEdnsClientSubnet: true` per upstream; `ForwardQueryBuilder` skips EDNS option type 8 | |
 | ECS scope caching | ✅ Cache keyed on ECS prefix | ❌ Not applicable (no cache) | |
 | EDNS padding (RFC 7830) | ✅ `addEDNSOption` or built-in padding | ❌ Planned (Phase 6) | Privacy gap on encrypted transports |
 | EDNS option manipulation | ✅ Add/remove arbitrary options | ❌ Not present | |
@@ -317,7 +321,7 @@
 | Feature | dnsdist | DnsLoadBalancer | Notes |
 |---|---|---|---|
 | Multi-process / multi-socket | ✅ `reusePort`, CPU socket pinning | ❌ Single process | dnsdist can pin listener threads to CPU cores |
-| `systemd` integration | ✅ Native notify, watchdog | ✅ `BackgroundService`, systemd-compatible | DnsLB does not send `READY=1` or heartbeat to systemd watchdog |
+| `systemd` integration | ✅ Native notify, watchdog | ✅ **fixed** `UseSystemd()` (READY=1 on start) + `SystemdWatchdogService` (WATCHDOG=1 at WATCHDOG_USEC/2) | |
 | Graceful restart | ✅ `SIGUSR2` or `restart` via API | ❌ SIGTERM only | |
 | Signal handling | ✅ `SIGHUP` reload, `SIGUSR1` dump stats | ❌ Only SIGTERM for shutdown | |
 | Config reload without downtime | ✅ | ❌ | |
@@ -344,8 +348,8 @@
 |---|---|---|
 | P2-1 | **`LeastConnections` falls back to random** | ✅ **Fixed** — `ConcurrentDictionary<string,int>` in-flight counter; `MinBy` selects the least-loaded upstream. |
 | P2-2 | **`Hashed` hashes pool name, not query name** | ✅ **Fixed** — hashes `query.Questions[0].Name`; pool name used only when no query name is available. |
-| P2-3 | **No rise/fall thresholds in health checker** | Open — single failure still marks a backend down. Add `RiseThreshold` / `FallThreshold` to `HealthCheckService`. |
-| P2-4 | **README claims Polly bulkhead; code does not have it** | Open — remove the claim from README or implement the bulkhead. |
+| P2-3 | **No rise/fall thresholds in health checker** | ✅ **Fixed** — `HealthCheckSettings.RiseThreshold` (default 2) and `FallThreshold` (default 3); `HealthCheckService.UpdateThresholds()` enforces both; counters reset on direction change. |
+| P2-4 | **README claims Polly bulkhead; code does not have it** | ✅ **Fixed** — Per-upstream `SemaphoreSlim` bulkhead controlled by `UpstreamSettings.MaxConcurrentQueries`; queries rejected immediately when the semaphore is exhausted; README updated to describe the actual mechanism. |
 | P2-5 | **RFC 5625 §7: EDNS0 options silently dropped** | ✅ **Fixed** — `ForwardQueryBuilder` copies `opt.Options` wholesale. |
 | P2-6 | **RFC 5625 §5: no UDP→TCP retry on TC=1** | ✅ **Fixed** — `UdpTcpUpstreamResolver` retries over TCP when upstream UDP response is truncated. |
 | P2-7 | **RFC 5625 §4.3: UDP response size not enforced** | ✅ **Fixed** — `DnsProcessor.TruncateIfNeeded` caps responses to client's EDNS0 `UdpPayloadSize`. |
@@ -355,22 +359,22 @@
 | # | Gap | Impact | Effort |
 |---|---|---|---|
 | P3-1 | **No Prometheus / metrics endpoint** | High: no visibility into QPS, latency, upstream health, block events | Medium: add `System.Diagnostics.Metrics` counters + `OpenTelemetry.Exporter.Prometheus.AspNetCore` |
-| P3-2 | **No config validation CLI (`--test`)** | Medium: config errors only discovered at runtime | Low: add `--test` argument to `Program.cs`; validate settings and exit |
+| P3-2 | **No config validation CLI (`--test`)** | ✅ **Fixed** — `--test` argument in `Program.cs`; parses YAML, validates listeners/pools/rules, prints errors, exits 0/1. | |
 | P3-3 | **No hot reload** | Medium: any config change requires downtime | High: YAML file watcher + in-place rule/pool replacement while holding read lock |
-| P3-4 | **systemd watchdog not implemented** | Low: systemd cannot detect a frozen process | Low: call `SystemdHelpers.NotifyWatchdog()` in a heartbeat `BackgroundService` |
+| P3-4 | **systemd watchdog not implemented** | ✅ **Fixed** — `SystemdWatchdogService` sends `WATCHDOG=1` via `ISystemdNotifier` at `WATCHDOG_USEC/2` interval; no-op when not running under systemd. | |
 
 ### Priority 4 — Feature parity with common dnsdist deployments
 
 | # | Gap | Impact | Effort |
 |---|---|---|---|
 | P4-1 | **No DNS response cache** | ✅ **Fixed** — `DnsResponseCache` backed by SIEVE eviction cache; positive responses, TTL-based lazy expiry. Remaining: negative caching, serve-stale, ECS/DNSSEC-aware keying, cache statistics. | |
-| P4-2 | **No QTYPE matching in rules** | Medium: cannot block ANY, AXFR, IXFR, or type-specific policies | Low: add `matchQueryType` to `RuleSettings` |
+| P4-2 | **No QTYPE matching in rules** | ✅ **Fixed** — `RuleSettings.MatchQueryType` (case-insensitive `RecordType` name); checked in `LoadBalancer.IsMatch` via `Enum.TryParse<RecordType>`. | |
 | P4-3 | **No boolean rule combinators (OR / NOT)** | Medium: complex policies require duplicated rules | Medium: introduce a `conditions` list with `operator: and/or` in `RuleSettings` |
 | P4-4 | **DoT upstream not implemented** | High: most encrypted upstream deployments use DoT (Cloudflare 1.1.1.1:853, Google 8.8.8.8:853) | High: implement `DotUpstreamResolver` with `SslStream` + connection pool |
 | P4-5 | **No TCP connection pooling for UDP/TCP upstreams** | Medium: fresh socket per TCP query; degrades above ~1 000 QPS | Medium: replace `TcpClient` per-query with a `SocketPool<TcpClient>` per upstream |
-| P4-6 | **No ECS stripping** | Medium: privacy gap; client subnets leaked to upstream resolvers | Low: strip `OptRecord` ECS option before forwarding |
+| P4-6 | **No ECS stripping** | ✅ **Fixed** — `UpstreamSettings.StripEdnsClientSubnet` (default `false`); `ForwardQueryBuilder` skips EDNS option type 8 (ECS) when set. Per-upstream, so geo-aware upstreams and privacy upstreams can coexist in one pool. | |
 | P4-7 | **No dnstap / remote logging** | Medium: cannot integrate with SIEM/SOC tooling | High: implement protobuf frame-stream encoder |
-| P4-8 | **No NXDOMAIN / SERVFAIL synthetic actions** | Low: block pages and security tools commonly use NXDOMAIN instead of REFUSED | Low: add two cases to the rule action switch |
+| P4-8 | **No NXDOMAIN / SERVFAIL synthetic actions** | ✅ **Fixed** — `"nxdomain"` and `"servfail"` cases in `LoadBalancer.ForwardQueryAsync` action switch; both use `CreateResponse` with the appropriate `ReturnCode`. | |
 | P4-9 | **No EDNS padding on encrypted upstreams** | Low: traffic analysis possible on DoH/DoT | Low: append zero-padding EDNS option to forwarded queries |
 | P4-10 | **No Extended DNS Errors (RFC 8914)** | Low: modern clients display EDE reason codes | Medium: add EDE option to synthetic responses |
 

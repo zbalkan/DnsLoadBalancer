@@ -83,6 +83,7 @@ public sealed class Program
                     services.AddSingleton<ILoadBalancer, LoadBalancer>();
                     services.AddSingleton<DnsProcessor>();
                     services.AddHostedService<HealthCheckService>();
+                    services.AddHostedService<SystemdWatchdogService>();
 
                     // ── Listeners ─────────────────────────────────────────
                     foreach (var listener in settings.Listeners)

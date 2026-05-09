@@ -106,6 +106,8 @@ Rules are evaluated in order against each inbound query. The first match wins.
 | `Forward` | Route to named pool |
 | `Drop` | Silent discard; no response allocated |
 | `Refuse` | Return `REFUSED` |
+| `NxDomain` | Return `NXDOMAIN` (e.g. block-page alternative to Drop) |
+| `ServFail` | Return `SERVFAIL` |
 | `Truncate` | Set TC bit; forces client TCP retry |
 | `Spoof` | Return configured IPv4 or IPv6 address |
 | `Delay` | Artificial delay then forward (testing) |
@@ -504,7 +506,7 @@ The following features are planned in priority order. Each corresponds to a gap 
 - **DoT upstream** — DNS-over-TLS on port 853 with TLS 1.2/1.3 and connection pooling.
 - **EDNS padding** — RFC 7830 padding on encrypted upstream queries to prevent traffic-analysis-based domain inference from TLS record sizes.
 - **DNSSEC cache key hardening** — Include `DO` and `CD` EDNS bits in cache keys to prevent cross-contamination between DNSSEC-aware and DNSSEC-unaware clients.
-- **ECS stripping** — Remove EDNS Client Subnet options from forwarded queries (privacy-preserving default); configurable per upstream for deployments requiring geo-aware resolution.
+- ✅ **ECS stripping** — `stripEdnsClientSubnet: true` per upstream; EDNS option type 8 (Client Subnet) is removed before forwarding. Configurable per upstream so geo-aware and privacy upstreams can coexist in one pool.
 
 ### Phase 7 — Advanced
 - **Consensus upstream mode** — Query all upstreams in a pool simultaneously; return the response only if all healthy upstreams agree on the CNAME chain and final IP set. Drop with `SERVFAIL` on divergence.
